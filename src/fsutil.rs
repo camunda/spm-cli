@@ -321,16 +321,10 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    /// A fresh directory, unique within the process by construction: the
-    /// clock alone is not (macOS ticks in microseconds), and parallel tests
-    /// such as the properties ask for the same `name`.
+    /// A fresh, empty directory from the shared scratch helper; parallel
+    /// tests such as the properties may ask for the same `name`.
     fn scratch(name: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("spm-fsutil-{name}-{}-{n}", std::process::id()));
-        // A reused pid may meet a tree an earlier run left behind.
-        std::fs::remove_dir_all(&p).ok();
+        let p = crate::testutil::scratch_path(&format!("spm-fsutil-{name}"));
         std::fs::create_dir_all(&p).unwrap();
         p
     }

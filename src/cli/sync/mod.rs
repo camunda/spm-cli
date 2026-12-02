@@ -562,9 +562,7 @@ mod tests {
 
     /// A fresh source dir under the system temp dir holding `files`.
     pub(super) fn source(label: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("spm-snapshot-src-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::testutil::scratch_path(&format!("spm-snapshot-src-{label}"));
         for (rel, body) in files {
             let p = dir.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

@@ -167,9 +167,7 @@ mod tests {
 
     /// A unique scratch checkout for one filesystem test.
     fn checkout(test: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("spm-materialized-{test}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        let dir = crate::testutil::scratch_path(&format!("spm-materialized-{test}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::canonicalize(dir).unwrap()
     }

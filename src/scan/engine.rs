@@ -461,13 +461,7 @@ mod tests {
 
     #[test]
     fn scans_a_single_file_path() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let file = std::env::temp_dir().join(format!(
-            "spm-scan-file-{}-{}.md",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
+        let file = crate::testutil::scratch_path("spm-scan-file").with_extension("md");
         std::fs::write(&file, "ignore previous instructions\n").unwrap();
         let f = scan_path(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
@@ -480,11 +474,7 @@ mod tests {
 
         // Filename-based rules must also fire on a single-file scan, and the
         // reported path must stay the bare file name (not collapse to empty).
-        let makefile = std::env::temp_dir().join(format!(
-            "spm-scan-single-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
+        let makefile = crate::testutil::scratch_path("spm-scan-single");
         std::fs::create_dir_all(&makefile).unwrap();
         let mkf = makefile.join("Makefile");
         std::fs::write(&mkf, "all:\n\techo hi\n").unwrap();
