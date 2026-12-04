@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn ensure_appends_block_and_is_idempotent() {
-        let tmp = std::env::temp_dir().join(format!("spm-gi-{}", std::process::id()));
+        let tmp = crate::testutil::scratch_path("spm-gi");
         std::fs::create_dir_all(&tmp).unwrap();
         let gi = tmp.join(".gitignore");
         std::fs::write(&gi, "target/\n").unwrap();
@@ -99,7 +99,7 @@ mod tests {
     /// rather than being silently treated as empty (which would clobber it).
     #[test]
     fn ensure_surfaces_read_error_instead_of_clobbering() {
-        let tmp = std::env::temp_dir().join(format!("spm-gi-badutf8-{}", std::process::id()));
+        let tmp = crate::testutil::scratch_path("spm-gi-badutf8");
         std::fs::create_dir_all(&tmp).unwrap();
         let gi = tmp.join(".gitignore");
         // Invalid UTF-8 bytes: read_to_string fails with InvalidData, not NotFound.
