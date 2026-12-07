@@ -2,7 +2,15 @@
 //! `SPM_TEST_RELEASE_REPO` points it at a hermetic `file://` release repo.
 
 use crate::common::{git_in, make_repo, Sandbox};
-use std::process::Output;
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::time::Duration;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -19,15 +27,43 @@ fn release_repo(sb: &Sandbox, tags: &[&str]) -> String {
 /// `spm <args>` with the check pointed at `repo`, outside CI and with no
 /// channel or opt-out inherited from the host.
 fn spm_checking(sb: &Sandbox, repo: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = checking_command(sb, repo, args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn checking_command(sb: &Sandbox, repo: &str, args: &[&str]) -> Command {
     let mut cmd = sb.command(args);
     cmd.env("SPM_TEST_RELEASE_REPO", repo)
         .env_remove("CI")
         .env_remove("SPM_NO_UPDATE_CHECK")
         .env_remove("SPM_INSTALL_CHANNEL");
-    for (k, v) in env {
-        cmd.env(k, v);
+    cmd
+}
+
+#[cfg(unix)]
+fn mkfifo(path: &Path) {
+    assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+/// The output of `child` once it exits, or `None` (and it is killed) when it
+/// is still running after a bound far past the check's deadline.
+#[cfg(unix)]
+fn exited(child: Child) -> Option<Output> {
+    let pid = child.id().to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(out) => Some(out.unwrap()),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-KILL", &pid]).status();
+            None
+        }
     }
-    cmd.output().unwrap()
 }
 
 fn stderr(out: &Output) -> String {
@@ -156,4 +192,77 @@ fn a_machine_policy_denying_the_release_repo_skips_the_check() {
     assert!(!stderr(&out).contains("is available"), "{}", stderr(&out));
     let cache = std::fs::read_to_string(cache_file(&sb)).unwrap();
     assert!(cache.contains("\"latest\": null"), "{cache}");
+}
+
+/// The cache is read off the command's thread, under the deadline: a cache
+/// file that blocks (a FIFO here, a hung network home) cannot hold the command.
+#[cfg(unix)]
+#[test]
+fn a_cache_file_that_blocks_cannot_hold_the_command() {
+    let sb = Sandbox::new();
+    let repo = release_repo(&sb, &["v99.0.0"]);
+    std::fs::create_dir_all(&sb.spm_home).unwrap();
+    mkfifo(&cache_file(&sb));
+    let plain = sb.spm(&["list"]);
+    let child = checking_command(&sb, &repo, &["list"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = exited(child).expect("the update cache held the command");
+    assert_eq!(out.status.code(), plain.status.code());
+    assert_eq!(out.stdout, plain.stdout);
+    assert!(!stderr(&out).contains("is available"), "{}", stderr(&out));
+}
+
+/// Interrupting spm kills the check's git and the helpers it spawned, though
+/// they run in a process group of their own (out of the terminal's Ctrl-C):
+/// spm forwards the signal, then dies of it as before. The helper holds a FIFO
+/// open, so the FIFO reaches EOF only once they are all dead; spm is
+/// interrupted only once the helper holds it, with a timeout far past that.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_command_kills_the_check_in_flight() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let sb = Sandbox::new();
+    let fifo = sb.root.join("held");
+    mkfifo(&fifo);
+    let helper = sb.root.join("helper.sh");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nexec 3>'{}'\nexec tail -f /dev/null\n",
+            fifo.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (opened, is_open) = mpsc::channel();
+    let (closed, eof) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = std::fs::File::open(fifo).unwrap();
+        opened.send(()).unwrap();
+        let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
+    });
+    let child = checking_command(&sb, &format!("ext::{}", helper.display()), &["list"])
+        .env("SPM_TEST_CHECK_TIMEOUT", "600")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "protocol.ext.allow")
+        .env("GIT_CONFIG_VALUE_0", "always")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = is_open.recv_timeout(Duration::from_secs(60));
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let out = exited(child).expect("spm outlived its interrupt");
+    assert_eq!(ready, Ok(()), "the helper never opened the FIFO");
+    assert!(interrupted.success());
+    assert_eq!(out.status.signal(), Some(2), "{}", stderr(&out));
+    assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
 }

@@ -4,10 +4,12 @@
 //! re-exported here, so callers only ever name `git::…`.
 
 mod command;
+#[cfg(unix)]
+mod group;
 mod repository;
 mod transport;
 
-pub use command::version;
+pub use command::{abandon_remotes, version};
 pub use repository::{
     default_branch, fetch_commit, is_at_commit, is_ignored, is_tracked, ls_remote, probe,
     remote_ref_names, remote_refs, remote_tags_within, Reach,

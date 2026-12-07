@@ -4,13 +4,14 @@
 //! The newest release is the highest `vX.Y.Z` tag of spm's repository (one
 //! bounded `git ls-remote`, pre-releases ignored), cached for a day in
 //! `$SPM_HOME/update-check.json` — a failed check included, so an offline
-//! machine does not retry on every run. A stale cache is first claimed (under
-//! a non-blocking lock, `update-check.lock`: a run finding it busy does not
-//! check, nor does one finding the cache refreshed once it holds it; its check
-//! time is moved to now, so a run killed mid-check is not retried at once), then
-//! refreshed on a background thread while the command runs; [`Check::finish`]
-//! waits for it until [`DEADLINE`] after the start at most (git itself is
-//! killed after [`TIMEOUT`]) and prints the notice. The check never changes a
+//! machine does not retry on every run. Everything runs on a background
+//! thread while the command runs, cache reads included (any file may block):
+//! a stale cache is first claimed (under a non-blocking lock,
+//! `update-check.lock`: a run finding it busy does not check, nor does one
+//! finding the cache refreshed once it holds it; its check time is moved to
+//! now, so a run killed mid-check is not retried at once), then refreshed.
+//! [`Check::finish`] waits for the thread until [`DEADLINE`] after the start
+//! at most (git itself is killed after [`TIMEOUT`]) and prints the notice. The check never changes a
 //! command's output on stdout or its exit status.
 
 use crate::{git, jsonfile, paths, shell, version};
@@ -47,8 +48,9 @@ const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest the `git ls-remote` of a refresh may run: it is killed after.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The longest a refresh may hold a command, counted from [`Check::start`]:
-/// past it the notice is dropped, whatever the refresh is stuck on.
+/// The longest the check may hold a command, counted from [`Check::start`]:
+/// past it the notice is dropped, whatever the check is stuck on (a cache
+/// file that blocks, a refresh).
 const DEADLINE: Duration = Duration::from_millis(2500);
 
 /// The target table of the release binaries, the one `npm/targets.mjs` reads.
@@ -57,17 +59,12 @@ const TARGETS: &str = include_str!("../npm/targets.json");
 /// The check of one command run: started before the command, finished after.
 pub struct Check(Option<Started>);
 
+/// The worker reading (and, when stale, refreshing) the cache: every file it
+/// touches may block (a FIFO, a hung network home), so none is touched on the
+/// command's thread.
 struct Started {
-    latest: Latest,
-    command: String,
-}
-
-enum Latest {
-    Known(Option<semver::Version>),
-    Refreshing {
-        started: Instant,
-        result: Receiver<Option<semver::Version>>,
-    },
+    deadline: Instant,
+    latest: Receiver<Option<semver::Version>>,
 }
 
 impl Check {
@@ -90,26 +87,26 @@ impl Check {
         let Ok(cache) = paths::spm_home().map(|home| home.join(CACHE_FILE)) else {
             return Check(None);
         };
-        let now = now();
-        let latest = match claim(&cache, now) {
-            Claim::Known(latest) => Latest::Known(latest),
-            Claim::Refresh(lock) => {
-                let url = hook.unwrap_or_else(|| REPOSITORY.to_string());
-                let (tx, result) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(refresh(&url, &cache, now));
-                    drop(lock);
-                });
-                Latest::Refreshing {
-                    started: Instant::now(),
-                    result,
+        let deadline = Instant::now() + deadline();
+        let url = hook.unwrap_or_else(|| REPOSITORY.to_string());
+        let (tx, latest) = mpsc::channel();
+        std::thread::spawn(move || {
+            let now = now();
+            let _ = tx.send(match claim(&cache, now) {
+                Claim::Known(latest) => latest,
+                Claim::Refresh(_lock) => {
+                    // git is killed before the deadline, however long the
+                    // cache took: spm never exits leaving it running.
+                    let left = deadline
+                        .saturating_duration_since(Instant::now())
+                        .saturating_sub(DEADLINE - TIMEOUT);
+                    (!left.is_zero())
+                        .then(|| refresh(&url, &cache, now, left))
+                        .flatten()
                 }
-            }
-        };
-        Check(Some(Started {
-            latest,
-            command: update_command(&channel(), &target()),
-        }))
+            });
+        });
+        Check(Some(Started { deadline, latest }))
     }
 
     /// Wait for a refresh in flight (until [`DEADLINE`] after the start) and,
@@ -117,15 +114,17 @@ impl Check {
     /// stderr. A failed write (a closed terminal) is ignored.
     pub fn finish(self) {
         let Some(started) = self.0 else { return };
-        let latest = match started.latest {
-            Latest::Known(latest) => latest,
-            Latest::Refreshing { started, result } => {
-                let left = DEADLINE.saturating_sub(started.elapsed());
-                result.recv_timeout(left).ok().flatten()
+        let left = started.deadline.saturating_duration_since(Instant::now());
+        let latest = match started.latest.recv_timeout(left) {
+            Ok(latest) => latest,
+            Err(_) => {
+                git::abandon_remotes();
+                None
             }
         };
         let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
-        if let Some(text) = notice(current.as_ref(), latest.as_ref(), &started.command) {
+        let command = update_command(&channel(), &target());
+        if let Some(text) = notice(current.as_ref(), latest.as_ref(), &command) {
             let _ = std::io::stderr().write_all(text.as_bytes());
         }
     }
@@ -171,6 +170,18 @@ fn test_hook() -> Option<String> {
 #[cfg(not(debug_assertions))]
 fn test_hook() -> Option<String> {
     None
+}
+
+/// The [`DEADLINE`] of this run. Debug builds honor `SPM_TEST_CHECK_TIMEOUT`
+/// (seconds, git's [`TIMEOUT`]), so a test acting on a check in flight never
+/// races it; the deadline stays half a second past the timeout.
+fn deadline() -> Duration {
+    let timeout = cfg!(debug_assertions)
+        .then(|| std::env::var("SPM_TEST_CHECK_TIMEOUT").ok())
+        .flatten()
+        .and_then(|secs| secs.parse().ok())
+        .map_or(TIMEOUT, Duration::from_secs);
+    timeout + (DEADLINE - TIMEOUT)
 }
 
 /// The target triple this binary was built for (see `build.rs`). Debug builds
@@ -282,8 +293,8 @@ fn try_lock(path: &Path) -> Option<std::fs::File> {
 }
 
 /// Ask `url` for its newest release and cache the answer (a failure too).
-fn refresh(url: &str, cache: &Path, now: u64) -> Option<semver::Version> {
-    let latest = git::remote_tags_within(url, TIMEOUT)
+fn refresh(url: &str, cache: &Path, now: u64, timeout: Duration) -> Option<semver::Version> {
+    let latest = git::remote_tags_within(url, timeout)
         .ok()
         .and_then(|tags| newest_release(&tags));
     save(cache, now, latest.as_ref().map(ToString::to_string));

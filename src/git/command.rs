@@ -2,12 +2,14 @@
 //! redirects under a source policy), failure capture, and the option-injection
 //! guard every remote entry point applies to its arguments.
 
+#[cfg(unix)]
+use super::group;
 use anyhow::{bail, Context, Result};
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// A failed `git` invocation. Keeps stderr so callers can tell a connection or
@@ -168,15 +170,10 @@ pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // Its own process group, so a timeout kills the helpers git spawned
-    // (`ssh`, `git-remote-https`) with it. The price: a Ctrl-C no longer
-    // reaches them, but git dies of the closed pipe once spm has exited.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn `git {}`", args.join(" ")))?;
-    let mut stdout = child
+    let mut tree =
+        Tree::spawn(cmd).with_context(|| format!("failed to spawn `git {}`", args.join(" ")))?;
+    let mut stdout = tree
+        .child
         .stdout
         .take()
         .context("git's stdout was not captured")?;
@@ -190,37 +187,119 @@ pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> 
     let out = match rx.recv_timeout(timeout) {
         Ok(out) => out.context("failed to read git's output")?,
         Err(_) => {
-            kill_tree(&mut child);
+            tree.kill();
             bail!("git {} timed out after {timeout:?}", args.join(" "));
         }
     };
-    let status = child.wait().context("failed to wait for git")?;
+    let status = tree.wait().context("failed to wait for git")?;
     if !status.success() {
         bail!("git {} failed ({status})", args.join(" "));
     }
     Ok(out.trim().to_string())
 }
 
-/// Kill `child` and every process it spawned, then reap it. Best effort: the
-/// caller has already given up on it.
-fn kill_tree(child: &mut Child) {
+/// The bounded gits still running (by pid) and whether spm gave up on them.
+/// Spawning, unregistering + reaping and abandoning each hold it, so none
+/// interleaves with another: an abandonment sees every git spawned, and
+/// never signals one already reaped (whose pid may be reused).
+struct Live {
+    abandoned: bool,
+    pids: Vec<u32>,
+}
+
+static LIVE: Mutex<Live> = Mutex::new(Live {
+    abandoned: false,
+    pids: Vec::new(),
+});
+
+fn live() -> MutexGuard<'static, Live> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Give up on every bounded git still running (`git_remote_within`), killing
+/// it with its helpers, and refuse to start more: spm is about to exit.
+pub fn abandon_remotes() {
+    let mut live = live();
+    live.abandoned = true;
+    for &pid in &live.pids {
+        kill_tree(pid);
+    }
+}
+
+/// Kill the git `pid` and every process it spawned: on Unix the process
+/// group it leads (see `group`); on Windows its tree by parent pid (a console
+/// Ctrl-C reaches every process there anyway).
+fn kill_tree(pid: u32) {
     #[cfg(unix)]
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: `kill` only sends a signal; the group is the one the child
-        // leads (spawned with `process_group(0)`), not ours.
-        unsafe { libc::kill(-group, libc::SIGKILL) };
+    if let Ok(pid) = i32::try_from(pid) {
+        group::kill_group(pid);
     }
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+/// A git spm may give up on, registered in [`LIVE`] until reaped.
+struct Tree {
+    child: Child,
+    /// Its group, registered for the signal handlers (Unix).
+    #[cfg(unix)]
+    group: Option<group::Slot>,
+}
+
+impl Tree {
+    fn spawn(mut cmd: Command) -> std::io::Result<Tree> {
+        let mut live = live();
+        if live.abandoned {
+            return Err(std::io::Error::other("spm is exiting: git not started"));
+        }
+        #[cfg(unix)]
+        let group = group::Slot::reserve();
+        #[cfg(unix)]
+        if group.is_some() {
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        }
+        let child = cmd.spawn()?;
+        #[cfg(unix)]
+        if let Some(group) = &group {
+            group.hold(child.id());
+        }
+        live.pids.push(child.id());
+        Ok(Tree {
+            child,
+            #[cfg(unix)]
+            group,
+        })
+    }
+
+    /// Kill the tree and reap git. Best effort: the caller has given up on it.
+    fn kill(&mut self) {
+        kill_tree(self.child.id());
+        let _ = self.child.kill();
+        let _ = self.wait();
+    }
+
+    /// Wait for git to exit, then unregister and reap it together. Until
+    /// reaped, its pid (and group id) cannot be reused: on Unix it is waited
+    /// for without reaping, on Windows the `Child` keeps its handle open.
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        group::exited(self.child.id())?;
+        #[cfg(windows)]
+        self.child.wait()?;
+        let mut live = live();
+        let pid = self.child.id();
+        live.pids.retain(|&p| p != pid);
+        #[cfg(unix)]
+        drop(self.group.take());
+        self.child.wait()
+    }
 }
 
 /// Reject a value that git could misinterpret as a command-line option.
@@ -254,45 +333,75 @@ pub fn version() -> Result<String> {
 mod tests {
     use super::*;
 
-    /// A timeout kills git's helpers too, not only git: a helper left behind
-    /// would keep the connection (and spm's pipe) open. The `ext::` helper
-    /// below hangs while holding a FIFO open; the FIFO reaches EOF only once
-    /// every process holding it is dead.
+    /// An `ext::` remote whose helper runs `script` (then hangs), in a fresh
+    /// scratch dir; returns the dir and the URL.
     #[cfg(unix)]
-    #[test]
-    fn a_timeout_kills_the_helpers_git_spawned() {
+    fn hanging_remote(script: &str) -> (std::path::PathBuf, String) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = crate::testutil::scratch_path("spm-kill-tree");
+        let dir = crate::testutil::scratch_path("spm-hanging-remote");
         std::fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join("held");
-        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-        assert!(status.success());
         let helper = dir.join("helper.sh");
         std::fs::write(
             &helper,
-            format!(
-                "#!/bin/sh\nexec 3>'{}'\nexec tail -f /dev/null\n",
-                fifo.display()
-            ),
+            format!("#!/bin/sh\n{script}\nexec tail -f /dev/null\n"),
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (tx, eof) = mpsc::channel();
-        let reader = fifo.clone();
-        std::thread::spawn(move || {
-            let mut held = std::fs::File::open(reader).unwrap();
-            let _ = tx.send(held.read_to_end(&mut Vec::new()).is_ok());
-        });
         let url = format!("ext::{}", helper.display());
-        let err = git_remote_within(
-            &url,
-            &["-c", "protocol.ext.allow=always", "ls-remote", &url],
-            Duration::from_millis(500),
-        )
-        .unwrap_err();
+        (dir, url)
+    }
+
+    #[cfg(unix)]
+    fn ls_remote_args(url: &str) -> [&str; 4] {
+        ["-c", "protocol.ext.allow=always", "ls-remote", url]
+    }
+
+    /// A git that does not finish in time is given up on, whenever it got
+    /// stuck (its helper's startup included).
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_git_times_out() {
+        let (dir, url) = hanging_remote("");
+        let err =
+            git_remote_within(&url, &ls_remote_args(&url), Duration::from_millis(200)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Killing an abandoned git kills the helpers it spawned too: one left
+    /// behind would keep the connection open. The helper holds a FIFO open,
+    /// and the tree is killed only once it has opened it; the FIFO then
+    /// reaches EOF only when every process holding it is dead.
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_tree_kills_the_helpers_git_spawned() {
+        let dir = crate::testutil::scratch_path("spm-kill-tree");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("held");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (remote, url) = hanging_remote(&format!("exec 3>'{}'", fifo.display()));
+        let (opened, is_open) = mpsc::channel();
+        let (closed, eof) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = std::fs::File::open(fifo).unwrap();
+            opened.send(()).unwrap();
+            let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
+        });
+        let mut cmd = git_command(&ls_remote_args(&url));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut tree = Tree::spawn(cmd).unwrap();
+        let ready = is_open.recv_timeout(Duration::from_secs(30));
+        tree.kill();
+        assert_eq!(ready, Ok(()), "the helper never opened the FIFO");
         assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
         std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&remote).unwrap();
     }
 
     /// The connectivity/auth classifier matches English stderr verbatim, so git

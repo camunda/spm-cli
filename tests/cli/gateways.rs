@@ -188,6 +188,10 @@ const GUARDS: &[Guard] = &[
                 "src/policy/active.rs",
                 "`Mutex::lock` on the process-wide active policy",
             ),
+            (
+                "src/git/command.rs",
+                "`Mutex::lock` on the registry of bounded gits still running",
+            ),
             ("src/cli/common.rs", "`Stdin::lock` to read a confirmation"),
             ("src/cli/target.rs", "`Stdin::lock` to read a confirmation"),
         ],
