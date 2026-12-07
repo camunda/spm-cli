@@ -10,9 +10,11 @@
 //! `update-check.lock`: a run finding it busy does not check, nor does one
 //! finding the cache refreshed once it holds it; its check time is moved to
 //! now, so a run killed mid-check is not retried at once), then refreshed.
-//! [`Check::finish`] waits for the thread until [`DEADLINE`] after the start
-//! at most (git itself is killed after [`TIMEOUT`]) and prints the notice. The check never changes a
-//! command's output on stdout or its exit status.
+//! The thread also builds the notice (detecting the install channel, which
+//! touches the filesystem too, only when a newer release exists);
+//! [`Check::finish`] waits for it until [`DEADLINE`] after the start at most
+//! (git itself is killed after [`TIMEOUT`]) and prints it. The check never
+//! changes a command's output on stdout or its exit status.
 
 use crate::{git, jsonfile, paths, shell, version};
 use serde::{Deserialize, Serialize};
@@ -64,7 +66,7 @@ pub struct Check(Option<Started>);
 /// command's thread.
 struct Started {
     deadline: Instant,
-    latest: Receiver<Option<semver::Version>>,
+    notice: Receiver<Option<String>>,
 }
 
 impl Check {
@@ -89,10 +91,10 @@ impl Check {
         };
         let deadline = Instant::now() + deadline();
         let url = hook.unwrap_or_else(|| REPOSITORY.to_string());
-        let (tx, latest) = mpsc::channel();
+        let (tx, notice_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let now = now();
-            let _ = tx.send(match claim(&cache, now) {
+            let latest = match claim(&cache, now) {
                 Claim::Known(latest) => latest,
                 Claim::Refresh(_lock) => {
                     // git is killed before the deadline, however long the
@@ -104,28 +106,31 @@ impl Check {
                         .then(|| refresh(&url, &cache, now, left))
                         .flatten()
                 }
-            });
+            };
+            // Channel detection touches the filesystem too, so it runs here,
+            // bounded by the deadline, and only when there is news.
+            let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
+            let _ = tx.send(notice(current.as_ref(), latest.as_ref(), || {
+                update_command(&channel(), &target())
+            }));
         });
-        Check(Some(Started { deadline, latest }))
+        Check(Some(Started {
+            deadline,
+            notice: notice_rx,
+        }))
     }
 
-    /// Wait for a refresh in flight (until [`DEADLINE`] after the start) and,
-    /// when the newest release is newer than this binary, print the notice to
-    /// stderr. A failed write (a closed terminal) is ignored.
+    /// Wait for the worker (until [`DEADLINE`] after the start) and print the
+    /// notice it built, if any — a newer release exists — to stderr. A failed write (a closed terminal) is ignored.
     pub fn finish(self) {
         let Some(started) = self.0 else { return };
         let left = started.deadline.saturating_duration_since(Instant::now());
-        let latest = match started.latest.recv_timeout(left) {
-            Ok(latest) => latest,
-            Err(_) => {
-                git::abandon_remotes();
-                None
+        match started.notice.recv_timeout(left) {
+            Ok(Some(text)) => {
+                let _ = std::io::stderr().write_all(text.as_bytes());
             }
-        };
-        let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
-        let command = update_command(&channel(), &target());
-        if let Some(text) = notice(current.as_ref(), latest.as_ref(), &command) {
-            let _ = std::io::stderr().write_all(text.as_bytes());
+            Ok(None) => {}
+            Err(_) => git::abandon_remotes(),
         }
     }
 }
@@ -390,14 +395,16 @@ fn asset_name(target: &str) -> Option<String> {
         .map(|t| t.asset)
 }
 
-/// The notice, when `latest` is newer than `current`.
+/// The notice, when `latest` is newer than `current`; `command` (the update
+/// command) is derived only then.
 fn notice(
     current: Option<&semver::Version>,
     latest: Option<&semver::Version>,
-    command: &str,
+    command: impl FnOnce() -> String,
 ) -> Option<String> {
     let (current, latest) = (current?, latest?);
     (latest > current).then(|| {
+        let command = command();
         format!("spm {latest} is available (you have {current}). Update with:\n  {command}\n")
     })
 }
@@ -535,7 +542,7 @@ mod tests {
 
     #[test]
     fn the_notice_shows_only_a_newer_release() {
-        let cmd = "cargo install spm-cli";
+        let cmd = || "cargo install spm-cli".to_string();
         assert_eq!(
             notice(Some(&v("0.3.2")), Some(&v("0.4.0")), cmd).as_deref(),
             Some(
@@ -545,5 +552,19 @@ mod tests {
         assert_eq!(notice(Some(&v("0.4.0")), Some(&v("0.4.0")), cmd), None);
         assert_eq!(notice(Some(&v("0.5.0")), Some(&v("0.4.0")), cmd), None);
         assert_eq!(notice(Some(&v("0.4.0")), None, cmd), None);
+    }
+
+    /// Detecting the channel touches the filesystem (it canonicalizes the
+    /// binary's directory and `$CARGO_HOME/bin`, which may hang), so a run
+    /// with nothing to announce never does it.
+    #[test]
+    fn no_notice_derives_no_update_command() {
+        let unreachable = || panic!("the update command was derived");
+        assert_eq!(
+            notice(Some(&v("0.4.0")), Some(&v("0.4.0")), unreachable),
+            None
+        );
+        assert_eq!(notice(Some(&v("0.4.0")), None, unreachable), None);
+        assert_eq!(notice(None, Some(&v("0.4.0")), unreachable), None);
     }
 }
