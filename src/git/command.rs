@@ -11,6 +11,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -237,14 +238,18 @@ fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitSt
     }
 }
 
-/// The bounded gits still running and whether spm gave up on them.
-/// Spawning, unregistering + reaping and abandoning each hold it, so none
-/// interleaves with another: an abandonment sees every git spawned, and
-/// never signals one already reaped (whose pid may be reused).
+/// The bounded gits still running. Registering, unregistering + reaping and
+/// killing each hold it, briefly (never across a launch, which may stall),
+/// so a kill never signals a git already reaped (whose pid may be reused).
 struct Live {
-    abandoned: bool,
     gits: Vec<Registered>,
 }
+
+/// Whether spm gave up on its bounded gits. Set before an abandonment takes
+/// [`LIVE`], read by a spawner after it registered its git: either the
+/// abandonment sees the git registered, or the spawner sees the flag and
+/// kills the git itself.
+static ABANDONED: AtomicBool = AtomicBool::new(false);
 
 /// A bounded git: its pid and, on Windows, its job ([`job::Job::id`], open
 /// while registered: its [`Tree`] closes it only once unregistered).
@@ -254,10 +259,7 @@ struct Registered {
     job: usize,
 }
 
-static LIVE: Mutex<Live> = Mutex::new(Live {
-    abandoned: false,
-    gits: Vec::new(),
-});
+static LIVE: Mutex<Live> = Mutex::new(Live { gits: Vec::new() });
 
 fn live() -> MutexGuard<'static, Live> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -266,8 +268,8 @@ fn live() -> MutexGuard<'static, Live> {
 /// Give up on every bounded git still running (`git_remote_within`), killing
 /// it with its helpers, and refuse to start more: spm is about to exit.
 pub fn abandon_remotes() {
-    let mut live = live();
-    live.abandoned = true;
+    ABANDONED.store(true, Ordering::SeqCst);
+    let live = live();
     for git in &live.gits {
         kill_tree(git);
     }
@@ -313,9 +315,9 @@ struct Tree {
 
 impl Tree {
     fn spawn(mut cmd: Command) -> std::io::Result<Tree> {
-        let mut live = live();
-        if live.abandoned {
-            return Err(std::io::Error::other("spm is exiting: git not started"));
+        let abandoned = || std::io::Error::other("spm is exiting: git not started");
+        if ABANDONED.load(Ordering::SeqCst) {
+            return Err(abandoned());
         }
         #[cfg(unix)]
         let group = group::Slot::reserve()
@@ -338,19 +340,24 @@ impl Tree {
             let _ = child.wait();
             return Err(err);
         }
-        live.gits.push(Registered {
+        live().gits.push(Registered {
             pid: child.id(),
             #[cfg(windows)]
             job: job.id(),
         });
-        Ok(Tree {
+        let tree = Tree {
             child,
             #[cfg(unix)]
             group: Some(group),
             #[cfg(windows)]
             job: Some(job),
             released: false,
-        })
+        };
+        if ABANDONED.load(Ordering::SeqCst) {
+            // Dropped unreleased: killed and reaped.
+            return Err(abandoned());
+        }
+        Ok(tree)
     }
 
     /// Wait for git to exit, leaving it registered and unreaped: until
@@ -556,6 +563,71 @@ mod tests {
             tree.release().unwrap();
         };
         assert!(helper_killed_by(release), "the helper outlived the release");
+    }
+
+    /// A git whose launch stalls (its executable on a hung filesystem) does
+    /// not hold the registry while it does, so an abandonment at the deadline
+    /// is not held behind it. The launch is stalled in `pre_exec`, which
+    /// reports it has begun, then waits for the test to let it go (a byte,
+    /// not EOF: a process another test forks meanwhile may hold the pipe).
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_launch_does_not_hold_the_registry() {
+        use std::os::unix::process::CommandExt;
+        let pipe = || {
+            let mut fds = [0; 2];
+            // SAFETY: `pipe` fills the two descriptors it is given, then they
+            // are closed on exec: a git another test starts never holds them.
+            unsafe {
+                assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                for fd in fds {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            (fds[0], fds[1])
+        };
+        let (began_read, began_write) = pipe();
+        let (go_read, go_write) = pipe();
+        let mut cmd = Command::new("true");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe calls on descriptors the child owns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::close(began_read);
+                libc::close(go_write);
+                libc::write(began_write, std::ptr::from_ref(&byte).cast(), 1);
+                libc::read(go_read, std::ptr::from_mut(&mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let (spawned_tx, spawned) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = spawned_tx.send(Tree::spawn(cmd).map(drop).is_ok());
+        });
+        let mut byte = 0u8;
+        // SAFETY: a blocking read of one byte from this test's pipe.
+        let began = unsafe { libc::read(began_read, std::ptr::from_mut(&mut byte).cast(), 1) } == 1;
+        let (free_tx, free) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(live());
+            let _ = free_tx.send(());
+        });
+        let registry_free = free.recv_timeout(Duration::from_secs(30)).is_ok();
+        // SAFETY: a byte lets the launch go on; then this test's descriptors
+        // are closed.
+        unsafe {
+            libc::write(go_write, std::ptr::from_ref(&byte).cast(), 1);
+            libc::close(go_write);
+            libc::close(go_read);
+            libc::close(began_write);
+            libc::close(began_read);
+        }
+        assert!(began, "the launch never began");
+        assert!(registry_free, "a stalled launch held the registry");
+        assert_eq!(spawned.recv_timeout(Duration::from_secs(30)), Ok(true));
     }
 
     /// Killing an abandoned git kills the helpers it spawned too: one left
