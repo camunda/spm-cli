@@ -106,7 +106,7 @@ impl Check {
         let (tx, notice_rx) = mpsc::channel();
         let started = Started::new(notice_rx, git::abandon_remotes);
         let deadline = started.deadline;
-        std::thread::spawn(move || {
+        let worker = std::thread::Builder::new().spawn(move || {
             let now = now();
             let latest = match claim(&cache, now) {
                 Claim::Known(latest) => latest,
@@ -128,7 +128,8 @@ impl Check {
                 update_command(&channel(), &target())
             }));
         });
-        Check(Some(started))
+        // No worker (the system refused a thread): no check, the command runs.
+        Check(worker.is_ok().then_some(started))
     }
 
     /// Wait for the worker (until [`DEADLINE`] after the start) and print the
@@ -257,8 +258,9 @@ fn read(path: &Path) -> Option<Cache> {
     jsonfile::load(path).ok()
 }
 
-/// Record a check at `now` that found `latest`; best effort.
-fn save(path: &Path, now: u64, latest: Option<String>) {
+/// Record a check at `now` that found `latest`; best effort: whether it was
+/// recorded.
+fn save(path: &Path, now: u64, latest: Option<String>) -> bool {
     if let Some(home) = path.parent() {
         let _ = std::fs::create_dir_all(home);
     }
@@ -266,7 +268,7 @@ fn save(path: &Path, now: u64, latest: Option<String>) {
         checked_at: now,
         latest,
     };
-    let _ = jsonfile::save(path, &record);
+    jsonfile::save(path, &record).is_ok()
 }
 
 /// Whether this run refreshes the cache.
@@ -293,9 +295,15 @@ fn claim(cache: &Path, now: u64) -> Claim {
             };
             match read(cache) {
                 Some(record) if fresh(record.checked_at, now) => known(Some(record)),
+                // A check this run cannot record would run again on every
+                // run, so it does not run at all.
                 stale => {
-                    save(cache, now, stale.and_then(|record| record.latest));
-                    Claim::Refresh(lock)
+                    let latest = stale.and_then(|record| record.latest);
+                    if save(cache, now, latest.clone()) {
+                        Claim::Refresh(lock)
+                    } else {
+                        Claim::Known(latest.and_then(|v| semver::Version::parse(&v).ok()))
+                    }
                 }
             }
         }
@@ -322,7 +330,7 @@ fn refresh(url: &str, cache: &Path, now: u64, timeout: Duration) -> Option<semve
     let latest = git::remote_tags_within(url, timeout)
         .ok()
         .and_then(|tags| newest_release(&tags));
-    save(cache, now, latest.as_ref().map(ToString::to_string));
+    let _ = save(cache, now, latest.as_ref().map(ToString::to_string));
     latest
 }
 

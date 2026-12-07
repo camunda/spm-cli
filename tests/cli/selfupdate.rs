@@ -194,6 +194,18 @@ fn a_machine_policy_denying_the_release_repo_skips_the_check() {
     assert!(cache.contains("\"latest\": null"), "{cache}");
 }
 
+/// A run that cannot record its check (the cache path is a directory here)
+/// does not check at all: it would otherwise check, and delay the command, on
+/// every run.
+#[test]
+fn a_cache_that_cannot_be_saved_skips_the_check() {
+    let sb = Sandbox::new();
+    let repo = release_repo(&sb, &["v99.0.0"]);
+    std::fs::create_dir_all(cache_file(&sb)).unwrap();
+    let out = spm_checking(&sb, &repo, &["list"], &[]);
+    assert!(!stderr(&out).contains("is available"), "{}", stderr(&out));
+}
+
 /// The cache is read off the command's thread, under the deadline: a cache
 /// file that blocks (a FIFO here, a hung network home) cannot hold the command.
 #[cfg(unix)]

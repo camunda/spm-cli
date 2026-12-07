@@ -209,9 +209,10 @@ fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitSt
     // unreaped meanwhile, so its group (a helper still holding the pipe) can
     // still be killed; then reaps it. Never joined: a helper outliving even a
     // kill (one that left the group) cannot block the caller.
-    std::thread::spawn(move || {
+    let waiter = std::thread::Builder::new().spawn(move || {
         let (read_tx, read) = mpsc::channel();
-        std::thread::spawn(move || {
+        // Without this thread `read` reports the output lost.
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut out = String::new();
             let _ = read_tx.send(stdout.read_to_string(&mut out).map(|_| out));
         });
@@ -223,6 +224,8 @@ fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitSt
             .and_then(|status| out.map(|out| (status, out)));
         let _ = tx.send(done);
     });
+    // Without the waiter the `Tree` it took is dropped: killed and reaped.
+    waiter.with_context(|| format!("failed to wait for `git {what}`"))?;
     match rx.recv_timeout(timeout) {
         Ok(done) => done.with_context(|| format!("failed to run `git {what}`")),
         Err(_) => {
@@ -291,11 +294,14 @@ fn kill_tree(pid: u32) {
 }
 
 /// A git spm may give up on, registered in [`LIVE`] until reaped.
+/// One dropped unreleased (no thread could be started to wait for it) is
+/// killed and reaped.
 struct Tree {
     child: Child,
     /// Its group, registered for the signal handlers (Unix).
     #[cfg(unix)]
     group: Option<group::Slot>,
+    released: bool,
 }
 
 impl Tree {
@@ -320,6 +326,7 @@ impl Tree {
             child,
             #[cfg(unix)]
             group,
+            released: false,
         })
     }
 
@@ -337,12 +344,23 @@ impl Tree {
     /// Unregister and reap git together (it has exited, or is being given up
     /// on): nothing can signal its pid once reused.
     fn release(&mut self) -> std::io::Result<ExitStatus> {
+        self.released = true;
         let mut live = live();
         let pid = self.child.id();
         live.pids.retain(|&p| p != pid);
         #[cfg(unix)]
         drop(self.group.take());
         self.child.wait()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if !self.released {
+            kill_live(self.child.id());
+            let _ = self.exited();
+            let _ = self.release();
+        }
     }
 }
 
@@ -458,6 +476,21 @@ mod tests {
     /// whether the command was killed before it opened the FIFO or after.
     #[cfg(unix)]
     fn timed_out_and_killed(name: &'static str, script: &str) -> (bool, bool) {
+        let (dir, cmd, held) = holding_fifo(name, script);
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(run_within(cmd, name, Duration::from_millis(200)).is_err());
+        });
+        let timed_out = finished.recv_timeout(Duration::from_secs(30)) == Ok(true);
+        let killed = all_closed(held);
+        std::fs::remove_dir_all(&dir).unwrap();
+        (timed_out, killed)
+    }
+
+    /// A scratch dir with a FIFO, `sh -c script` given it as `$1`, and the
+    /// FIFO's read end (opened without blocking, then made blocking).
+    #[cfg(unix)]
+    fn holding_fifo(name: &str, script: &str) -> (std::path::PathBuf, Command, std::fs::File) {
         let dir = crate::testutil::scratch_path(name);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("held");
@@ -466,7 +499,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let mut held = std::os::unix::fs::OpenOptionsExt::custom_flags(
+        let held = std::os::unix::fs::OpenOptionsExt::custom_flags(
             std::fs::OpenOptions::new().read(true),
             libc::O_NONBLOCK,
         )
@@ -483,19 +516,49 @@ mod tests {
         }
         let mut cmd = Command::new("sh");
         cmd.args(["-c", script, "sh"]).arg(&fifo);
-        let (done, finished) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(run_within(cmd, name, Duration::from_millis(200)).is_err());
-        });
-        let wait = Duration::from_secs(30);
-        let timed_out = finished.recv_timeout(wait) == Ok(true);
+        (dir, cmd, held)
+    }
+
+    /// Whether the FIFO `held` reads from reaches EOF (no process holds it).
+    #[cfg(unix)]
+    fn all_closed(mut held: std::fs::File) -> bool {
         let (closed, eof) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
         });
-        let killed = eof.recv_timeout(wait) == Ok(true);
+        eof.recv_timeout(Duration::from_secs(30)) == Ok(true)
+    }
+
+    /// A git dropped without being released (a thread to wait for it could
+    /// not be started) is killed with its group and reaped, not left behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_tree_is_killed_and_reaped() {
+        let script = "exec 3>\"$1\"; exec tail -f /dev/null";
+        let (dir, mut cmd, held) = holding_fifo("spm-dropped-tree", script);
+        drop(held);
+        let fifo = dir.join("held");
+        let (opened, is_open) = mpsc::channel();
+        let (closed, eof) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = std::fs::File::open(fifo).unwrap();
+            opened.send(()).unwrap();
+            let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
+        });
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let tree = Tree::spawn(cmd).unwrap();
+        let pid = tree.child.id();
+        let ready = is_open.recv_timeout(Duration::from_secs(30));
+        drop(tree);
+        assert_eq!(ready, Ok(()), "the command never opened the FIFO");
+        assert!(
+            !live().pids.contains(&pid),
+            "the dropped git stayed registered"
+        );
+        assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
         std::fs::remove_dir_all(&dir).unwrap();
-        (timed_out, killed)
     }
 
     /// The timeout bounds git's exit, not only its output: a git closing its
