@@ -107,6 +107,15 @@ fn dying() -> libc::c_int {
 }
 
 /// Kill the group `group` leads (a no-op for an id that is not a group's).
+/// Kill the process `pid` itself (a git leading no group: every slot was
+/// taken).
+pub(super) fn kill_process(pid: i32) {
+    if pid > 0 {
+        // SAFETY: `kill` only sends a signal.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
 pub(super) fn kill_group(group: i32) {
     if group > 0 {
         // SAFETY: `kill` only sends a signal (async-signal-safe); a negative

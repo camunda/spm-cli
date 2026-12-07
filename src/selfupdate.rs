@@ -59,6 +59,7 @@ const DEADLINE: Duration = Duration::from_millis(2500);
 const TARGETS: &str = include_str!("../npm/targets.json");
 
 /// The check of one command run: started before the command, finished after.
+/// One dropped unfinished (a panic unwinding past it) abandons its gits.
 pub struct Check(Option<Started>);
 
 /// The worker reading (and, when stale, refreshing) the cache: every file it
@@ -67,6 +68,18 @@ pub struct Check(Option<Started>);
 struct Started {
     deadline: Instant,
     notice: Receiver<Option<String>>,
+    /// Kills the gits the worker still runs ([`git::abandon_remotes`]).
+    abandon: fn(),
+}
+
+impl Started {
+    fn new(notice: Receiver<Option<String>>, abandon: fn()) -> Started {
+        Started {
+            deadline: Instant::now() + deadline(),
+            notice,
+            abandon,
+        }
+    }
 }
 
 impl Check {
@@ -89,9 +102,10 @@ impl Check {
         let Ok(cache) = paths::spm_home().map(|home| home.join(CACHE_FILE)) else {
             return Check(None);
         };
-        let deadline = Instant::now() + deadline();
         let url = hook.unwrap_or_else(|| REPOSITORY.to_string());
         let (tx, notice_rx) = mpsc::channel();
+        let started = Started::new(notice_rx, git::abandon_remotes);
+        let deadline = started.deadline;
         std::thread::spawn(move || {
             let now = now();
             let latest = match claim(&cache, now) {
@@ -114,23 +128,29 @@ impl Check {
                 update_command(&channel(), &target())
             }));
         });
-        Check(Some(Started {
-            deadline,
-            notice: notice_rx,
-        }))
+        Check(Some(started))
     }
 
     /// Wait for the worker (until [`DEADLINE`] after the start) and print the
-    /// notice it built, if any — a newer release exists — to stderr. A failed write (a closed terminal) is ignored.
-    pub fn finish(self) {
-        let Some(started) = self.0 else { return };
+    /// notice it built, if any — a newer release exists — to stderr. A failed
+    /// write (a closed terminal) is ignored.
+    pub fn finish(mut self) {
+        let Some(started) = self.0.take() else { return };
         let left = started.deadline.saturating_duration_since(Instant::now());
         match started.notice.recv_timeout(left) {
             Ok(Some(text)) => {
                 let _ = std::io::stderr().write_all(text.as_bytes());
             }
             Ok(None) => {}
-            Err(_) => git::abandon_remotes(),
+            Err(_) => (started.abandon)(),
+        }
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        if let Some(started) = self.0.take() {
+            (started.abandon)();
         }
     }
 }
@@ -422,6 +442,23 @@ mod tests {
     /// meanwhile, keeps its answer and leaves it alone rather than refresh too.
     /// (A released lock is never re-taken here: a child another test forks
     /// meanwhile could still hold it, #143.)
+    /// A check the command never finished (a panic unwound past it) still
+    /// kills the gits its worker runs: spm is exiting.
+    #[test]
+    fn an_unfinished_check_abandons_its_gits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ABANDONED: AtomicBool = AtomicBool::new(false);
+        let (_worker, notice) = mpsc::channel();
+        let check = Check(Some(Started::new(notice, || {
+            ABANDONED.store(true, Ordering::SeqCst)
+        })));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _check = check;
+            panic!("the command panicked");
+        }));
+        assert!(ABANDONED.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn simultaneous_starts_refresh_once() {
         let home = crate::testutil::scratch_path("spm-update-claim");

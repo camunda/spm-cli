@@ -196,27 +196,37 @@ fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitSt
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut tree = Tree::spawn(cmd).with_context(|| format!("failed to spawn `git {what}`"))?;
+    let pid = tree.child.id();
     let mut stdout = tree
         .child
         .stdout
         .take()
         .context("git's stdout was not captured")?;
     let (tx, rx) = mpsc::channel();
-    // Reads until git exits (closing its stdout); never joined, so a helper
-    // still holding the pipe after a kill cannot block the caller.
+    // Waits for git to exit (and reaps it) while another thread drains its
+    // stdout, so the timeout bounds the exit, not only the output (git may
+    // close stdout early, then hang). Never joined: a helper still holding
+    // the pipe after a kill cannot block the caller.
     std::thread::spawn(move || {
-        let mut out = String::new();
-        let _ = tx.send(stdout.read_to_string(&mut out).map(|_| out));
+        let (read_tx, read) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = read_tx.send(stdout.read_to_string(&mut out).map(|_| out));
+        });
+        let done = tree.wait().and_then(|status| {
+            read.recv()
+                .map_err(std::io::Error::other)?
+                .map(|out| (status, out))
+        });
+        let _ = tx.send(done);
     });
-    let out = match rx.recv_timeout(timeout) {
-        Ok(out) => out.context("failed to read git's output")?,
+    match rx.recv_timeout(timeout) {
+        Ok(done) => done.with_context(|| format!("failed to run `git {what}`")),
         Err(_) => {
-            tree.kill();
+            kill_live(pid);
             bail!("git {what} timed out after {timeout:?}");
         }
-    };
-    let status = tree.wait().context("failed to wait for git")?;
-    Ok((status, out))
+    }
 }
 
 /// The bounded gits still running (by pid) and whether spm gave up on them.
@@ -247,13 +257,24 @@ pub fn abandon_remotes() {
     }
 }
 
-/// Kill the git `pid` and every process it spawned: on Unix the process
-/// group it leads (see `group`); on Windows its tree by parent pid (a console
-/// Ctrl-C reaches every process there anyway).
+/// Kill the bounded git `pid` with its helpers, unless it was already reaped
+/// (its pid may be reused): it is still in [`LIVE`] until then.
+fn kill_live(pid: u32) {
+    let live = live();
+    if live.pids.contains(&pid) {
+        kill_tree(pid);
+    }
+}
+
+/// Kill the git `pid` and every process it spawned: on Unix git itself and
+/// the process group it leads (see `group`; it leads none when every slot was
+/// taken); on Windows its tree by parent pid (a console Ctrl-C reaches every
+/// process there anyway). Only for a pid in [`LIVE`], so not yet reaped.
 fn kill_tree(pid: u32) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(pid) {
         group::kill_group(pid);
+        group::kill_process(pid);
     }
     #[cfg(windows)]
     {
@@ -297,13 +318,6 @@ impl Tree {
             #[cfg(unix)]
             group,
         })
-    }
-
-    /// Kill the tree and reap git. Best effort: the caller has given up on it.
-    fn kill(&mut self) {
-        kill_tree(self.child.id());
-        let _ = self.child.kill();
-        let _ = self.wait();
     }
 
     /// Wait for git to exit, then unregister and reap it together. Until
@@ -418,11 +432,70 @@ mod tests {
             .stderr(Stdio::null());
         let mut tree = Tree::spawn(cmd).unwrap();
         let ready = is_open.recv_timeout(Duration::from_secs(30));
-        tree.kill();
+        kill_live(tree.child.id());
+        let _ = tree.wait();
         assert_eq!(ready, Ok(()), "the helper never opened the FIFO");
         assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&remote).unwrap();
+    }
+
+    /// The timeout bounds git's exit, not only its output: a git closing its
+    /// stdout early, then hanging, is killed too (the FIFO it holds reaches
+    /// EOF) rather than waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_closing_its_output_early_still_times_out() {
+        let dir = crate::testutil::scratch_path("spm-early-eof");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("held");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "exec >&-; exec 3>'{}'; exec tail -f /dev/null",
+                fifo.display()
+            ),
+        ]);
+        // Opened (without blocking) before the command starts, then made
+        // blocking: a FIFO no writer holds reads EOF, whether the command was
+        // killed before it opened the FIFO or after.
+        let mut held = std::os::unix::fs::OpenOptionsExt::custom_flags(
+            std::fs::OpenOptions::new().read(true),
+            libc::O_NONBLOCK,
+        )
+        .open(&fifo)
+        .unwrap();
+        // SAFETY: `fcntl` on a descriptor this test owns.
+        unsafe {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&held);
+            libc::fcntl(
+                fd,
+                libc::F_SETFL,
+                libc::fcntl(fd, libc::F_GETFL) & !libc::O_NONBLOCK,
+            );
+        }
+        let (closed, eof) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(run_within(cmd, "early-eof", Duration::from_millis(200)).is_err());
+        });
+        let wait = Duration::from_secs(30);
+        assert_eq!(
+            finished.recv_timeout(wait),
+            Ok(true),
+            "the exit was waited for unbounded"
+        );
+        std::thread::spawn(move || {
+            let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
+        });
+        assert_eq!(eof.recv_timeout(wait), Ok(true));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The connectivity/auth classifier matches English stderr verbatim, so git
