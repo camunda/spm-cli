@@ -335,6 +335,8 @@ impl Tree {
             unsafe { cmd.pre_exec(move || launch.publish()) };
         }
         #[cfg(windows)]
+        job::contain_spm()?;
+        #[cfg(windows)]
         let job = job::Job::new()?;
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, job::SUSPENDED);
@@ -573,6 +575,92 @@ mod tests {
             tree.release().unwrap();
         };
         assert!(helper_killed_by(release), "the helper outlived the release");
+    }
+
+    /// Set for [`unadopted_launch_in_a_helper`] (unset: a no-op test).
+    #[cfg(windows)]
+    const UNADOPTED: &str = "SPM_TEST_UNADOPTED_LAUNCH";
+
+    /// Launches a git the bounded way (so spm joins its job), then a process
+    /// created suspended and never adopted, as one cut off by spm's exit
+    /// between its creation and its adoption; prints its pid, and exits. The
+    /// cut-off process holds the stdout pipe it inherited.
+    #[cfg(windows)]
+    #[test]
+    fn unadopted_launch_in_a_helper() {
+        use std::os::windows::process::CommandExt;
+        if std::env::var_os(UNADOPTED).is_none() {
+            return;
+        }
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/d", "/c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Tree::spawn(cmd).unwrap().release().unwrap();
+        let mut cut = Command::new("cmd");
+        cut.args(["/d", "/c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .creation_flags(job::SUSPENDED);
+        let cut = cut.spawn().unwrap();
+        println!("\ncut-off pid {}", cut.id());
+        // Left to spm's job, as a launch cut off before its adoption is.
+        std::mem::forget(cut);
+    }
+
+    /// A launch cut off by spm's exit before joining its own job dies with
+    /// spm's job rather than stay suspended forever: the pipe it inherited
+    /// reaches EOF once spm has exited.
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_cut_off_by_spm_exiting_dies_with_it() {
+        use std::io::BufRead;
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git::command::tests::unadopted_launch_in_a_helper",
+                "--nocapture",
+            ])
+            .env(UNADOPTED, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let out = helper.stdout.take().unwrap();
+        let (line_tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines() {
+                let _ = line_tx.send(line.unwrap_or_default());
+            }
+        });
+        let mut pid = None;
+        let closed = loop {
+            match lines.recv_timeout(Duration::from_secs(60)) {
+                Ok(line) => {
+                    if let Some((_, id)) = line.trim().split_once("cut-off pid ") {
+                        pid = Some(id.to_owned());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break true,
+                Err(mpsc::RecvTimeoutError::Timeout) => break false,
+            }
+        };
+        if !closed {
+            if let Some(pid) = &pid {
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/PID", pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let status = helper.wait().unwrap();
+        assert!(pid.is_some(), "the helper never launched: {status:?}");
+        assert!(status.success(), "the helper failed: {status:?}");
+        assert!(closed, "a launch cut off by spm's exit outlived it");
     }
 
     /// A git whose launch stalls (its executable on a hung filesystem) does

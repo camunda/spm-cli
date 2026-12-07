@@ -5,9 +5,15 @@
 //! itself has exited, which a kill by parent pid (`taskkill /T`) cannot see.
 //! Giving up on git terminates the job; closing it (the `Tree` is dropped, or
 //! spm dies) kills whatever is left in it.
+//!
+//! Between git's creation and its adoption, it is only in spm's own job
+//! ([`contain_spm`]), which spm joins before its first such launch: a child
+//! is created in its parent's job, so one cut off by spm's exit before it
+//! joined its own is killed when spm's job closes, not left suspended.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -18,7 +24,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
 };
 
 /// The creation flag a git joining a [`Job`] is spawned with.
@@ -71,6 +77,24 @@ impl Job {
 
     fn handle(&self) -> HANDLE {
         self.0.as_raw_handle()
+    }
+}
+
+/// Put spm in a job of its own, killing what is left in it when spm exits
+/// (its handle closes), once; every process spm starts afterwards is created
+/// in it. Fails (and keeps failing) when spm cannot join one: a git must not
+/// then be started where a launch cut off by spm's exit would be orphaned.
+pub(super) fn contain_spm() -> std::io::Result<()> {
+    static SPM: OnceLock<Option<Job>> = OnceLock::new();
+    let joined = SPM.get_or_init(|| {
+        let job = Job::new().ok()?;
+        // SAFETY: the job's handle is open; the pseudo-handle names spm.
+        let assigned = unsafe { AssignProcessToJobObject(job.handle(), GetCurrentProcess()) };
+        (assigned != 0).then_some(job)
+    });
+    match joined {
+        Some(_) => Ok(()),
+        None => Err(std::io::Error::other("spm could not join a job of its own")),
     }
 }
 
