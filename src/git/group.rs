@@ -30,6 +30,9 @@ struct Shared {
     /// the handler missed (still reserved) or read just before it was
     /// released is settled by its owner instead.
     dying: AtomicI32,
+    /// Nonzero once spm gave up on its bounded gits ([`abandon`]): it is
+    /// about to exit, so a launching child must not exec git either.
+    abandoned: AtomicI32,
     /// The process the handler forwards for: a forked child running it
     /// before it execs only dies of the signal.
     owner: AtomicI32,
@@ -39,6 +42,14 @@ struct Shared {
 
 /// The [`Shared`] page, mapped once, before any slot is reserved.
 static SHARED: AtomicPtr<Shared> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The [`Shared`] page, mapping it (and installing the handlers) the first
+/// time.
+fn installed() -> Option<&'static Shared> {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(install);
+    shared()
+}
 
 fn shared() -> Option<&'static Shared> {
     // SAFETY: a non-null pointer is the page `map` mapped and never unmaps;
@@ -63,13 +74,11 @@ impl Slot {
     /// no shared page), installing the forwarding handlers the first time;
     /// dies when a signal is being forwarded.
     pub(super) fn reserve() -> Option<Slot> {
-        static HANDLERS: Once = Once::new();
-        HANDLERS.call_once(install);
         #[cfg(test)]
         if FULL.with(std::cell::Cell::get) {
             return None;
         }
-        let shared = shared()?;
+        let shared = installed()?;
         let slot = (0..SLOTS)
             .find(|&i| {
                 shared.groups[i]
@@ -119,13 +128,15 @@ pub(super) struct Launch {
 
 impl Launch {
     /// Publish the calling child's group (it must lead it) in the slot, then
-    /// refuse to exec when spm is dying by then. Async-signal-safe: atomics
+    /// refuse to exec when spm is dying or has abandoned its gits by then. Async-signal-safe: atomics
     /// on the shared page, `getpid` and a raw OS error (no allocation).
     pub(super) fn publish(self) -> std::io::Result<()> {
         // SAFETY: `getpid` is async-signal-safe.
         let group = unsafe { libc::getpid() };
         self.shared.groups[self.index].store(group, Ordering::SeqCst);
-        if self.shared.dying.load(Ordering::SeqCst) != 0 {
+        if self.shared.dying.load(Ordering::SeqCst) != 0
+            || self.shared.abandoned.load(Ordering::SeqCst) != 0
+        {
             return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
         }
         Ok(())
@@ -190,11 +201,25 @@ pub(super) fn kill_group(group: i32) {
     }
 }
 
+/// Give up on every launched or launching git, for good: kill each group
+/// published, and make a child that publishes its own later not exec (the
+/// same order as the handler's, so no launch in flight slips between). The
+/// caller holds the registry, so no slot is released and reaped meanwhile.
+/// Maps the page if no launch has yet: one starting after this sees the flag.
+pub(super) fn abandon() {
+    if let Some(shared) = installed() {
+        shared.abandoned.store(1, Ordering::SeqCst);
+        for group in &shared.groups {
+            kill_child_group(group.load(Ordering::SeqCst));
+        }
+    }
+}
+
 /// Kill the group `group` leads if its leader is a child of spm's not reaped
 /// yet (checked without reaping it): a launch whose exec failed is reaped by
 /// `Command::spawn` while its published group is still in its slot, and
 /// that id may since name another process's group. Only on the way to
-/// dying. Left open: std reaping a failed launch between the check and the
+/// exiting (dying, or abandoning). Left open: std reaping a failed launch between the check and the
 /// kill, which then reaches another group only if pid allocation wrapped
 /// around onto that id in the meantime.
 pub(super) fn kill_child_group(group: i32) {

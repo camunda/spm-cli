@@ -270,6 +270,9 @@ fn live() -> MutexGuard<'static, Live> {
 pub fn abandon_remotes() {
     ABANDONED.store(true, Ordering::SeqCst);
     let live = live();
+    // Launches not registered yet included, stalled ones too.
+    #[cfg(unix)]
+    group::abandon();
     for git in &live.gits {
         kill_tree(git);
     }
@@ -642,10 +645,12 @@ mod tests {
     #[cfg(unix)]
     const STALLED_LAUNCH: &str = "SPM_TEST_STALLED_LAUNCH";
 
-    /// The process [`a_signal_during_a_stalled_launch_ends_spm`] signals: it
-    /// launches `sh` stalled in its `pre_exec`, which opens `began` for
-    /// writing (left open, so its reader sees EOF only once the child is
-    /// gone), then waits for a writer on `go`.
+    /// The process [`stalled_launch_ended_by`] ends: it launches `sh`
+    /// stalled in its `pre_exec`, which opens `began` for writing (left
+    /// open, so its reader sees EOF only once the child is gone), then
+    /// waits for a writer on `go`. With an `abandon` FIFO, the launch runs
+    /// on a thread, and a writer on `abandon` makes it abandon its gits and
+    /// exit, as spm does at the update check's deadline.
     #[cfg(unix)]
     #[test]
     fn stalled_launch_in_a_helper() {
@@ -673,19 +678,33 @@ mod tests {
                 Ok(())
             });
         }
-        let _ = Tree::spawn(cmd).map(drop);
+        let abandon = dir.join("abandon");
+        if !abandon.exists() {
+            let _ = Tree::spawn(cmd).map(drop);
+            return;
+        }
+        std::thread::spawn(move || drop(Tree::spawn(cmd)));
+        drop(std::fs::File::open(abandon).unwrap());
+        abandon_remotes();
     }
 
-    /// A terminating signal ends spm even while a launch is stalled before
-    /// git is exec'd (its group not known yet), and the launch then gives
-    /// up rather than exec git after spm is gone.
+    /// Run [`stalled_launch_in_a_helper`], end it with `end` (given its pid
+    /// and dir) once its launch has stalled, then let the launch go on.
+    /// Returns how the helper exited (`None`: it did not, within the bound)
+    /// and whether the launch exec'd git after all.
     #[cfg(unix)]
-    #[test]
-    fn a_signal_during_a_stalled_launch_ends_spm() {
-        use std::os::unix::process::ExitStatusExt;
+    fn stalled_launch_ended_by(
+        abandon: bool,
+        end: fn(u32, &std::path::Path),
+    ) -> (Option<ExitStatus>, bool) {
         let dir = crate::testutil::scratch_path("spm-stalled-launch");
         std::fs::create_dir_all(&dir).unwrap();
-        for fifo in ["began", "go"] {
+        let fifos: &[&str] = if abandon {
+            &["began", "go", "abandon"]
+        } else {
+            &["began", "go"]
+        };
+        for fifo in fifos {
             assert!(Command::new("mkfifo")
                 .arg(dir.join(fifo))
                 .status()
@@ -730,8 +749,7 @@ mod tests {
             let _ = gone_tx.send(held.read_to_end(&mut Vec::new()).is_ok());
         });
         assert_eq!(began.recv_timeout(Duration::from_secs(30)), Ok(true));
-        // SAFETY: signals the helper, unreaped until `cleanup` takes it.
-        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGTERM) };
+        end(pid, &dir);
         let (exited_tx, exited) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = exited_tx.send(group::exited(pid).is_ok());
@@ -740,21 +758,105 @@ mod tests {
             Ok(true) => cleanup
                 .helper
                 .take()
-                .and_then(|mut helper| helper.wait().ok())
-                .and_then(|status| status.signal()),
+                .and_then(|mut helper| helper.wait().ok()),
             _ => None,
         };
         drop(cleanup);
         let child_gone = gone.recv_timeout(Duration::from_secs(30));
         let ran = dir.join("ran").exists();
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(child_gone, Ok(true), "the launching child never ended");
+        (ended, ran)
+    }
+
+    /// A terminating signal ends spm even while a launch is stalled before
+    /// git is exec'd (its group not known yet), and the launch then gives
+    /// up rather than exec git after spm is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_during_a_stalled_launch_ends_spm() {
+        use std::os::unix::process::ExitStatusExt;
+        let (ended, ran) = stalled_launch_ended_by(false, |pid, _| {
+            // SAFETY: signals the helper, unreaped until the driver reaps it.
+            unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGTERM) };
+        });
         assert_eq!(
-            ended,
+            ended.and_then(|status| status.signal()),
             Some(libc::SIGTERM),
             "a stalled launch kept spm alive"
         );
-        assert_eq!(child_gone, Ok(true), "the launching child never ended");
         assert!(!ran, "a launch exec'd git after spm died");
+    }
+
+    /// Abandoning the bounded gits at the update check's deadline reaches a
+    /// launch still stalled before git is exec'd (not registered yet): spm
+    /// exits, and the launch then gives up rather than exec git.
+    #[cfg(unix)]
+    #[test]
+    fn abandoning_during_a_stalled_launch_stops_it() {
+        let (ended, ran) = stalled_launch_ended_by(true, |_, dir| {
+            let abandon = dir.join("abandon");
+            std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(abandon)));
+        });
+        assert!(
+            ended.is_some_and(|status| status.success()),
+            "abandoning did not let spm exit: {ended:?}"
+        );
+        assert!(!ran, "a launch exec'd git after spm abandoned it");
+    }
+
+    /// Set for [`abandoned_first_in_a_helper`] (unset: a no-op test).
+    #[cfg(unix)]
+    const ABANDONED_FIRST: &str = "SPM_TEST_ABANDONED_FIRST";
+
+    /// In a fresh process, gives up on its gits before any launch has
+    /// mapped the shared page, then launches one (past the registry's
+    /// check, as a spawner that passed it before abandonment would).
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_first_in_a_helper() {
+        if std::env::var_os(ABANDONED_FIRST).is_none() {
+            return;
+        }
+        group::abandon();
+        let mut cmd = Command::new("true");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        assert!(
+            Tree::spawn(cmd).is_err(),
+            "a launch after abandoning exec'd git"
+        );
+    }
+
+    /// Abandoning before any launch still stops one that starts after it:
+    /// the shared page is mapped by whichever comes first.
+    #[cfg(unix)]
+    #[test]
+    fn abandoning_before_any_launch_stops_a_later_one() {
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git::command::tests::abandoned_first_in_a_helper",
+            ])
+            .env(ABANDONED_FIRST, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = helper.id();
+        let (exited_tx, exited) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = exited_tx.send(group::exited(pid).is_ok());
+        });
+        let done = exited.recv_timeout(Duration::from_secs(30));
+        if done != Ok(true) {
+            let _ = helper.kill();
+        }
+        let status = helper.wait().unwrap();
+        assert_eq!(done, Ok(true), "the helper never exited");
+        assert!(status.success(), "a launch after abandoning exec'd git");
     }
 
     /// The handler spares a group whose leader spm already reaped: a launch
