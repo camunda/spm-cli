@@ -8,9 +8,9 @@ use anyhow::{bail, Context, Result};
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A failed `git` invocation. Keeps stderr so callers can tell a connection or
 /// authentication failure (worth retrying over another protocol) from a genuine
@@ -80,7 +80,16 @@ pub(super) fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
 /// `fetch` — never for local store/config steps.
 /// `url` is the remote being contacted (for `fetch`, what `origin` points at).
 pub(super) fn git_remote(url: &str, args: &[&str], cwd: Option<&Path>) -> Result<String> {
-    let pin = redirect_pin(url, cwd)?;
+    let pin = redirect_pin(url, |mut cmd| {
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let out = cmd.output().context("failed to spawn `git config`")?;
+        Ok(out
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+    })?;
     let pin: Vec<&str> = pin.iter().map(String::as_str).collect();
     run_git(&pin, args, cwd, true)
 }
@@ -94,8 +103,12 @@ pub(super) fn git_remote(url: &str, args: &[&str], cwd: Option<&Path>) -> Result
 /// (no config entry can match it more specifically, and command-line config
 /// wins ties), then ask git for the value it will actually use and refuse
 /// unless it is `false` — that also covers a URL `-c` can't carry (one with
-/// `=`, which ends a `-c` key). Returns the extra `-c` arguments to pass.
-fn redirect_pin(url: &str, cwd: Option<&Path>) -> Result<Vec<String>> {
+/// `=`, which ends a `-c` key). `run` runs that `git config` (its stdout, or
+/// `None` when it failed). Returns the extra `-c` arguments to pass.
+fn redirect_pin(
+    url: &str,
+    run: impl FnOnce(Command) -> Result<Option<String>>,
+) -> Result<Vec<String>> {
     let http = url.split_once("://").is_some_and(|(scheme, _)| {
         matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
     });
@@ -115,12 +128,8 @@ fn redirect_pin(url: &str, cwd: Option<&Path>) -> Result<Vec<String>> {
         "http.followRedirects",
         url,
     ]);
-    let mut cmd = git_command(&args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let out = cmd.output().context("failed to spawn `git config`")?;
-    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "false" {
+    let value = run(git_command(&args))?;
+    if value.as_deref().map(str::trim) != Some("false") {
         bail!(
             "refusing to contact {url}: a source policy is in force, but git config enables \
              `http.followRedirects` for this URL and spm can't override it; remove that setting \
@@ -155,23 +164,38 @@ pub(super) fn run_git(
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Like [`git_remote`] (run without a working directory), but bounded: git is
-/// killed when it has not finished within `timeout`, so a hung connection can
-/// never hold the caller. Its stderr is discarded: callers only need success
-/// and stdout.
+/// Like [`git_remote`] (run without a working directory), but bounded: every
+/// git it runs (the redirect preflight included) is killed when they have not
+/// all finished within `timeout`, so a hung connection or config can never
+/// hold the caller, nor outlive it. Its stderr is discarded: callers only need
+/// success and stdout.
 pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> Result<String> {
-    let pin = redirect_pin(url, None)?;
+    let deadline = Instant::now() + timeout;
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let pin = redirect_pin(url, |cmd| {
+        let (status, out) = run_within(cmd, "config", left())?;
+        Ok(status.success().then_some(out))
+    })?;
     let full: Vec<&str> = pin
         .iter()
         .map(String::as_str)
         .chain(args.iter().copied())
         .collect();
-    let mut cmd = git_command(&full);
+    let what = args.join(" ");
+    let (status, out) = run_within(git_command(&full), &what, left())?;
+    if !status.success() {
+        bail!("git {what} failed ({status})");
+    }
+    Ok(out.trim().to_string())
+}
+
+/// Run `cmd` (`git <what>`) as a [`Tree`], killed when it has not finished
+/// within `timeout`: its exit status and stdout.
+fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitStatus, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut tree =
-        Tree::spawn(cmd).with_context(|| format!("failed to spawn `git {}`", args.join(" ")))?;
+    let mut tree = Tree::spawn(cmd).with_context(|| format!("failed to spawn `git {what}`"))?;
     let mut stdout = tree
         .child
         .stdout
@@ -188,14 +212,11 @@ pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> 
         Ok(out) => out.context("failed to read git's output")?,
         Err(_) => {
             tree.kill();
-            bail!("git {} timed out after {timeout:?}", args.join(" "));
+            bail!("git {what} timed out after {timeout:?}");
         }
     };
     let status = tree.wait().context("failed to wait for git")?;
-    if !status.success() {
-        bail!("git {} failed ({status})", args.join(" "));
-    }
-    Ok(out.trim().to_string())
+    Ok((status, out))
 }
 
 /// The bounded gits still running (by pid) and whether spm gave up on them.

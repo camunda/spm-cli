@@ -215,6 +215,51 @@ fn a_cache_file_that_blocks_cannot_hold_the_command() {
     assert!(!stderr(&out).contains("is available"), "{}", stderr(&out));
 }
 
+/// Under a source policy, an HTTP check first asks git whether redirects stay
+/// off for the URL; that preflight is bounded and killed like the check
+/// itself, so a git config that blocks (an include of a FIFO here) can neither
+/// hold the command nor outlive it. The test holds the FIFO's write end (open
+/// only once the preflight reads it) and writes comment lines until the reader
+/// is gone.
+#[cfg(unix)]
+#[test]
+fn a_git_config_that_blocks_cannot_outlive_the_command() {
+    use std::io::Write;
+    let sb = Sandbox::new();
+    let fifo = sb.root.join("included");
+    mkfifo(&fifo);
+    std::fs::write(
+        sb.home.join(".gitconfig"),
+        format!("[include]\n\tpath = {}\n", fifo.display()),
+    )
+    .unwrap();
+    let policy = sb.root.join("policy.json");
+    std::fs::write(&policy, "{\"allowedSources\": [\"127.0.0.1:9/*\"]}\n").unwrap();
+    let (opened, is_open) = mpsc::channel();
+    let (closed, reader_gone) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+        opened.send(()).unwrap();
+        while held.write_all(b"# spm\n").is_ok() {}
+        closed.send(()).unwrap();
+    });
+    let child = checking_command(&sb, "http://127.0.0.1:9/camunda/spm-cli.git", &["list"])
+        .env("SPM_POLICY", &policy)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait = Duration::from_secs(60);
+    is_open
+        .recv_timeout(wait)
+        .expect("the preflight never read the config");
+    let out = exited(child).expect("git config held the command");
+    assert!(!stderr(&out).contains("is available"), "{}", stderr(&out));
+    reader_gone
+        .recv_timeout(wait)
+        .expect("git config outlived the command");
+}
+
 /// Interrupting spm kills the check's git and the helpers it spawned, though
 /// they run in a process group of their own (out of the terminal's Ctrl-C):
 /// spm forwards the signal, then dies of it as before. The helper holds a FIFO
