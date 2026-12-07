@@ -1,13 +1,16 @@
 //! Operations on a repository: resolving and listing remote refs, probing a
 //! remote, fetching one commit into a checkout, and local work-tree queries.
 
-use super::command::{git, git_command, git_remote, reject_option_like, run_git};
+use super::command::{
+    git, git_command, git_remote, git_remote_within, reject_option_like, run_git,
+};
 use super::transport::{is_connectivity_failure, transport, with_transport};
 use crate::ids::CommitSha;
 use crate::remote::{protocol_of, rewrite, Protocol};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// Resolve remote refs to a commit SHA without cloning. Pass multiple refspecs
 /// (e.g. a tag and its `^{}` peel) — the peeled/dereferenced commit wins, so
@@ -60,6 +63,21 @@ pub fn remote_refs(url: &str, refspecs: &[&str]) -> Result<BTreeMap<String, Stri
         args.extend_from_slice(refspecs);
         Ok(parse_ref_shas(&git_remote(u, &args, None)?))
     })
+}
+
+/// The names of the remote's tags (`v1.2.0`, not `refs/tags/v1.2.0`), in one
+/// bounded `ls-remote` (see [`git_remote_within`]). Contacts `url` exactly as
+/// given — no `--protocol` rewrite or fallback, which belong to the command's
+/// own remotes — but still through the machine source policy
+/// ([`crate::policy::gate_machine`]).
+pub fn remote_tags_within(url: &str, timeout: Duration) -> Result<Vec<String>> {
+    reject_option_like("repository URL", url)?;
+    crate::policy::gate_machine(url)?;
+    let out = git_remote_within(url, &["ls-remote", "--tags", url], timeout)?;
+    Ok(parse_ref_shas(&out)
+        .into_keys()
+        .filter_map(|r| r.strip_prefix("refs/tags/").map(str::to_string))
+        .collect())
 }
 
 /// Parse `ls-remote` output (`<sha>\t<ref>` lines) into `ref -> sha`, letting a

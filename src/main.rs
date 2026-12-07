@@ -21,6 +21,7 @@ mod resolver;
 mod scan;
 mod schema;
 mod scope;
+mod selfupdate;
 mod shell;
 mod skillcheck;
 mod store;
@@ -52,8 +53,12 @@ fn proptest_config(cases: u32) -> proptest::test_runner::Config {
 }
 
 fn main() {
-    if let Err(err) = cli::run() {
+    let (result, update_check) = cli::run();
+    if let Err(err) = &result {
         eprintln!("error: {err:#}");
+    }
+    update_check.finish();
+    if result.is_err() {
         std::process::exit(1);
     }
 }

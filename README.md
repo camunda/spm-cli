@@ -324,6 +324,25 @@ Assets: `spm-x86_64-unknown-linux-gnu`, `spm-aarch64-unknown-linux-gnu`,
 `spm-x86_64-apple-darwin`, `spm-aarch64-apple-darwin`,
 `spm-x86_64-pc-windows-msvc.exe`.
 
+**Update notice.** When a newer `spm` release exists, commands print one notice to **stderr**
+after their own output, with the update command for how this binary was
+installed (npm, `cargo install` or a release binary):
+
+```
+spm 0.13.0 is available (you have 0.12.0). Update with:
+  npm i -g @camunda8/spm@latest
+```
+
+The newest release is the highest `vX.Y.Z` tag of `github.com/camunda/spm-cli`
+(one `git ls-remote`, pre-releases ignored), checked at most once a day and
+cached in `$SPM_HOME/update-check.json` — a failed check too, so an offline
+machine is not slowed down on every run. The check is bounded (2s) and never
+changes stdout or the exit status. It is skipped when stderr is not a terminal,
+when `CI` is set, with `SPM_NO_UPDATE_CHECK=1`, for `--json` output,
+`install --locked`, `doctor` without `--online`, and in development builds. It
+contacts spm's own repository, so a machine source policy (`SPM_POLICY`) that
+does not allow it skips the check.
+
 **From source:**
 
 ```bash

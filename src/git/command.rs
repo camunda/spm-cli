@@ -4,8 +4,11 @@
 
 use anyhow::{bail, Context, Result};
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// A failed `git` invocation. Keeps stderr so callers can tell a connection or
 /// authentication failure (worth retrying over another protocol) from a genuine
@@ -148,6 +151,49 @@ pub(super) fn run_git(
         .into());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Like [`git_remote`] (run without a working directory), but bounded: git is
+/// killed when it has not finished within `timeout`, so a hung connection can
+/// never hold the caller. Its stderr is discarded: callers only need success
+/// and stdout.
+pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> Result<String> {
+    let pin = redirect_pin(url, None)?;
+    let full: Vec<&str> = pin
+        .iter()
+        .map(String::as_str)
+        .chain(args.iter().copied())
+        .collect();
+    let mut child = git_command(&full)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn `git {}`", args.join(" ")))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("git's stdout was not captured")?;
+    let (tx, rx) = mpsc::channel();
+    // Reads until git exits (closing its stdout); never joined, so a helper
+    // still holding the pipe after a kill cannot block the caller.
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = tx.send(stdout.read_to_string(&mut out).map(|_| out));
+    });
+    let out = match rx.recv_timeout(timeout) {
+        Ok(out) => out.context("failed to read git's output")?,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("git {} timed out after {timeout:?}", args.join(" "));
+        }
+    };
+    let status = child.wait().context("failed to wait for git")?;
+    if !status.success() {
+        bail!("git {} failed ({status})", args.join(" "));
+    }
+    Ok(out.trim().to_string())
 }
 
 /// Reject a value that git could misinterpret as a command-line option.

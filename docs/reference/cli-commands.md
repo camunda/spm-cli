@@ -639,6 +639,41 @@ spm scan --json        # findings as a JSON document (same exit code)
 To override the gate for content you trust (or a false positive), set
 `SPM_ALLOW_SUSPICIOUS=1`: findings are printed as warnings but never block.
 
+## Update notice
+
+When a newer `spm` release exists, every command prints one notice to stderr
+after its own output (also when the command failed):
+
+```
+spm 0.13.0 is available (you have 0.12.0). Update with:
+  gh release download --repo camunda/spm-cli --pattern spm-aarch64-apple-darwin
+```
+
+The update command follows how the binary was installed: `npm i -g
+@camunda8/spm@latest` when it runs through the npm launcher (which sets
+`SPM_INSTALL_CHANNEL=npm`), `cargo install spm-cli` when the binary sits in
+`$CARGO_HOME/bin` (default `~/.cargo/bin`), else `gh release download` with the
+release asset of the running platform (from `npm/targets.json`, the table the
+releases are built from), or `cargo install spm-cli` on a platform without one.
+
+- The newest release is the highest `vX.Y.Z` tag of
+  `https://github.com/camunda/spm-cli`, read with one `git ls-remote --tags`;
+  pre-release tags are ignored.
+- The answer is cached in `$SPM_HOME/update-check.json` for 24 hours. A failed
+  check (offline, unreachable, timed out) is silent and cached as well, so it
+  is not retried on every run. While the cache is fresh, no network is used.
+- A refresh runs alongside the command and is bounded: git is killed after 2
+  seconds, and the command waits for it at most 2.5 seconds after it started.
+  A refresh first claims the cache, so concurrent runs do not check too. The
+  check never changes stdout or the exit status.
+- It only passes the machine source policy (`SPM_POLICY` /
+  `$SPM_HOME/policy.json`); a project's `allowedSources` does not apply to spm's
+  own repository. A machine policy that denies it skips the check.
+- It is skipped when stderr is not a terminal, when `CI` is set (to any value), with
+  `SPM_NO_UPDATE_CHECK=1` (any value but `0`/`false`/`no`/`off`), for `--json`
+  output, for `spm install --locked`, for `spm doctor` without `--online`, and
+  in development (debug) builds.
+
 ## Machine-readable output (`--json`)
 
 `spm list`, `spm status`, `spm outdated`, `spm doctor` and `spm scan` accept

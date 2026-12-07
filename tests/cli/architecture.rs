@@ -72,6 +72,7 @@ const ALLOWED_EDGES: &[(&str, &[&str])] = &[
             "resolver",
             "scan",
             "scope",
+            "selfupdate",
             "shell",
             "skillcheck",
             "store",
@@ -79,6 +80,10 @@ const ALLOWED_EDGES: &[(&str, &[&str])] = &[
             "vendor",
             "version",
         ],
+    ),
+    (
+        "selfupdate",
+        &["git", "jsonfile", "paths", "shell", "version"],
     ),
     (
         "transitive",
