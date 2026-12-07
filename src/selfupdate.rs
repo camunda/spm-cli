@@ -4,8 +4,10 @@
 //! The newest release is the highest `vX.Y.Z` tag of spm's repository (one
 //! bounded `git ls-remote`, pre-releases ignored), cached for a day in
 //! `$SPM_HOME/update-check.json` — a failed check included, so an offline
-//! machine does not retry on every run. A stale cache is first claimed (its
-//! check time moved to now, so concurrent runs do not check too), then
+//! machine does not retry on every run. A stale cache is first claimed (under
+//! a non-blocking lock, `update-check.lock`: a run finding it busy does not
+//! check, nor does one finding the cache refreshed once it holds it; its check
+//! time is moved to now, so a run killed mid-check is not retried at once), then
 //! refreshed on a background thread while the command runs; [`Check::finish`]
 //! waits for it until [`DEADLINE`] after the start at most (git itself is
 //! killed after [`TIMEOUT`]) and prints the notice. The check never changes a
@@ -35,6 +37,9 @@ const NPM_PACKAGE: &str = "@camunda8/spm";
 
 /// The cache file, under `$SPM_HOME`.
 const CACHE_FILE: &str = "update-check.json";
+
+/// The lock one refresh at a time holds, under `$SPM_HOME`.
+const LOCK_FILE: &str = "update-check.lock";
 
 /// How long a check (successful or not) is trusted before the next one.
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -86,16 +91,14 @@ impl Check {
             return Check(None);
         };
         let now = now();
-        let latest = match read(&cache) {
-            Some(record) if fresh(record.checked_at, now) => Latest::Known(record.latest()),
-            stale => {
-                // Claim the refresh, keeping what is known meanwhile.
-                let known = stale.and_then(|record| record.latest);
-                save(&cache, now, known);
+        let latest = match claim(&cache, now) {
+            Claim::Known(latest) => Latest::Known(latest),
+            Claim::Refresh(lock) => {
                 let url = hook.unwrap_or_else(|| REPOSITORY.to_string());
                 let (tx, result) = mpsc::channel();
                 std::thread::spawn(move || {
                     let _ = tx.send(refresh(&url, &cache, now));
+                    drop(lock);
                 });
                 Latest::Refreshing {
                     started: Instant::now(),
@@ -230,6 +233,54 @@ fn save(path: &Path, now: u64, latest: Option<String>) {
     let _ = jsonfile::save(path, &record);
 }
 
+/// Whether this run refreshes the cache.
+enum Claim {
+    /// It does not: the cache is fresh, or another run is refreshing it.
+    Known(Option<semver::Version>),
+    /// It does, holding the refresh lock (released when the file is dropped,
+    /// or the process exits) until the refresh ends.
+    Refresh(std::fs::File),
+}
+
+/// Claim the refresh of a stale `cache`: take the refresh lock beside it
+/// without waiting (busy: another run is refreshing, so this one keeps what is
+/// known), re-read the cache under it (that run may just have finished), then
+/// move its check time to now, so a run killed mid-refresh is not retried on
+/// every start.
+fn claim(cache: &Path, now: u64) -> Claim {
+    let known = |record: Option<Cache>| Claim::Known(record.and_then(|r| r.latest()));
+    match read(cache) {
+        Some(record) if fresh(record.checked_at, now) => known(Some(record)),
+        stale => {
+            let Some(lock) = try_lock(&cache.with_file_name(LOCK_FILE)) else {
+                return known(stale);
+            };
+            match read(cache) {
+                Some(record) if fresh(record.checked_at, now) => known(Some(record)),
+                stale => {
+                    save(cache, now, stale.and_then(|record| record.latest));
+                    Claim::Refresh(lock)
+                }
+            }
+        }
+    }
+}
+
+/// The exclusive lock on `path`, unless another process holds it.
+fn try_lock(path: &Path) -> Option<std::fs::File> {
+    if let Some(home) = path.parent() {
+        let _ = std::fs::create_dir_all(home);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 /// Ask `url` for its newest release and cache the answer (a failure too).
 fn refresh(url: &str, cache: &Path, now: u64) -> Option<semver::Version> {
     let latest = git::remote_tags_within(url, TIMEOUT)
@@ -346,6 +397,32 @@ mod tests {
 
     fn v(s: &str) -> semver::Version {
         semver::Version::parse(s).unwrap()
+    }
+
+    /// Runs starting together refresh once: the first claims the stale cache
+    /// and holds the refresh lock; another, finding the cache stale again
+    /// meanwhile, keeps its answer and leaves it alone rather than refresh too.
+    /// (A released lock is never re-taken here: a child another test forks
+    /// meanwhile could still hold it, #143.)
+    #[test]
+    fn simultaneous_starts_refresh_once() {
+        let home = crate::testutil::scratch_path("spm-update-claim");
+        let cache = home.join(CACHE_FILE);
+        save(&cache, 1, Some("1.0.0".into()));
+        let now = 1 + TTL.as_secs() + 1;
+
+        let first = claim(&cache, now);
+        assert!(matches!(first, Claim::Refresh(_)));
+        assert_eq!(read(&cache).unwrap().checked_at, now);
+
+        save(&cache, 1, Some("1.0.0".into()));
+        match claim(&cache, now) {
+            Claim::Known(latest) => assert_eq!(latest, Some(v("1.0.0"))),
+            Claim::Refresh(_) => panic!("refreshed while another run holds the lock"),
+        }
+        assert_eq!(read(&cache).unwrap().checked_at, 1);
+        drop(first);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

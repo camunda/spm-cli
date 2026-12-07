@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -164,10 +164,16 @@ pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> 
         .map(String::as_str)
         .chain(args.iter().copied())
         .collect();
-    let mut child = git_command(&full)
-        .stdin(Stdio::null())
+    let mut cmd = git_command(&full);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // Its own process group, so a timeout kills the helpers git spawned
+    // (`ssh`, `git-remote-https`) with it. The price: a Ctrl-C no longer
+    // reaches them, but git dies of the closed pipe once spm has exited.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn `git {}`", args.join(" ")))?;
     let mut stdout = child
@@ -184,8 +190,7 @@ pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> 
     let out = match rx.recv_timeout(timeout) {
         Ok(out) => out.context("failed to read git's output")?,
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             bail!("git {} timed out after {timeout:?}", args.join(" "));
         }
     };
@@ -194,6 +199,28 @@ pub(super) fn git_remote_within(url: &str, args: &[&str], timeout: Duration) -> 
         bail!("git {} failed ({status})", args.join(" "));
     }
     Ok(out.trim().to_string())
+}
+
+/// Kill `child` and every process it spawned, then reap it. Best effort: the
+/// caller has already given up on it.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `kill` only sends a signal; the group is the one the child
+        // leads (spawned with `process_group(0)`), not ours.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Reject a value that git could misinterpret as a command-line option.
@@ -226,6 +253,47 @@ pub fn version() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A timeout kills git's helpers too, not only git: a helper left behind
+    /// would keep the connection (and spm's pipe) open. The `ext::` helper
+    /// below hangs while holding a FIFO open; the FIFO reaches EOF only once
+    /// every process holding it is dead.
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_kills_the_helpers_git_spawned() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testutil::scratch_path("spm-kill-tree");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("held");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        let helper = dir.join("helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nexec 3>'{}'\nexec tail -f /dev/null\n",
+                fifo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, eof) = mpsc::channel();
+        let reader = fifo.clone();
+        std::thread::spawn(move || {
+            let mut held = std::fs::File::open(reader).unwrap();
+            let _ = tx.send(held.read_to_end(&mut Vec::new()).is_ok());
+        });
+        let url = format!("ext::{}", helper.display());
+        let err = git_remote_within(
+            &url,
+            &["-c", "protocol.ext.allow=always", "ls-remote", &url],
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The connectivity/auth classifier matches English stderr verbatim, so git
     /// (and the ssh/curl helpers it spawns) must run under a fixed message

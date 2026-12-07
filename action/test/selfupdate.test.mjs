@@ -20,7 +20,7 @@ function releaseRepo(dir) {
 /// project but still checks; `--version` exits before the check starts): a hermetic release repo and SPM_HOME.
 function checkingEnv(dir, extra = {}) {
   const env = { ...process.env, SPM_HOME: join(dir, "home"), SPM_TEST_RELEASE_REPO: releaseRepo(dir), ...extra };
-  for (const k of ["CI", "SPM_NO_UPDATE_CHECK", "SPM_INSTALL_CHANNEL"]) if (!(k in extra)) delete env[k];
+  for (const k of ["CI", "SPM_NO_UPDATE_CHECK", "SPM_INSTALL_CHANNEL", "SPM_POLICY"]) if (!(k in extra)) delete env[k];
   return env;
 }
 

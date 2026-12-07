@@ -120,6 +120,10 @@ const GUARDS: &[Guard] = &[
                 "src/pathid.rs",
                 "opens a read-only Windows handle to query a file's identity",
             ),
+            (
+                "src/selfupdate.rs",
+                "opens the update-check lock file to lock it; nothing is written",
+            ),
         ],
     },
     Guard {
@@ -155,10 +159,17 @@ const GUARDS: &[Guard] = &[
         imports: &[],
         // Not left to the write guard: its allow-list is wider than this one.
         opaque: &["fs::File"],
-        allowed: &[(
-            "src/cli/session.rs",
-            "the private `StateLock` behind every command's state lock",
-        )],
+        allowed: &[
+            (
+                "src/cli/session.rs",
+                "the private `StateLock` behind every command's state lock",
+            ),
+            (
+                "src/selfupdate.rs",
+                "the update check's non-blocking refresh lock, outside any \
+                 scope's state (a busy lock skips the check, never waits)",
+            ),
+        ],
     },
     Guard {
         // `File::lock` shares its name with `Mutex::lock` and `Stdin::lock`, so
