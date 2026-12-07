@@ -203,21 +203,24 @@ fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitSt
         .take()
         .context("git's stdout was not captured")?;
     let (tx, rx) = mpsc::channel();
-    // Waits for git to exit (and reaps it) while another thread drains its
-    // stdout, so the timeout bounds the exit, not only the output (git may
-    // close stdout early, then hang). Never joined: a helper still holding
-    // the pipe after a kill cannot block the caller.
+    // Waits for git to exit while another thread drains its stdout, so the
+    // timeout bounds the exit, not only the output (git may close stdout
+    // early, then hang); then for the output, keeping git registered and
+    // unreaped meanwhile, so its group (a helper still holding the pipe) can
+    // still be killed; then reaps it. Never joined: a helper outliving even a
+    // kill (one that left the group) cannot block the caller.
     std::thread::spawn(move || {
         let (read_tx, read) = mpsc::channel();
         std::thread::spawn(move || {
             let mut out = String::new();
             let _ = read_tx.send(stdout.read_to_string(&mut out).map(|_| out));
         });
-        let done = tree.wait().and_then(|status| {
-            read.recv()
-                .map_err(std::io::Error::other)?
-                .map(|out| (status, out))
-        });
+        let out = tree
+            .exited()
+            .and_then(|()| read.recv().map_err(std::io::Error::other)?);
+        let done = tree
+            .release()
+            .and_then(|status| out.map(|out| (status, out)));
         let _ = tx.send(done);
     });
     match rx.recv_timeout(timeout) {
@@ -320,14 +323,20 @@ impl Tree {
         })
     }
 
-    /// Wait for git to exit, then unregister and reap it together. Until
-    /// reaped, its pid (and group id) cannot be reused: on Unix it is waited
+    /// Wait for git to exit, leaving it registered and unreaped: until
+    /// reaped, its pid (and group id) cannot be reused — on Unix it is waited
     /// for without reaping, on Windows the `Child` keeps its handle open.
-    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+    fn exited(&mut self) -> std::io::Result<()> {
         #[cfg(unix)]
         group::exited(self.child.id())?;
         #[cfg(windows)]
         self.child.wait()?;
+        Ok(())
+    }
+
+    /// Unregister and reap git together (it has exited, or is being given up
+    /// on): nothing can signal its pid once reused.
+    fn release(&mut self) -> std::io::Result<ExitStatus> {
         let mut live = live();
         let pid = self.child.id();
         live.pids.retain(|&p| p != pid);
@@ -433,20 +442,23 @@ mod tests {
         let mut tree = Tree::spawn(cmd).unwrap();
         let ready = is_open.recv_timeout(Duration::from_secs(30));
         kill_live(tree.child.id());
-        let _ = tree.wait();
+        let _ = tree.exited();
+        let _ = tree.release();
         assert_eq!(ready, Ok(()), "the helper never opened the FIFO");
         assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&remote).unwrap();
     }
 
-    /// The timeout bounds git's exit, not only its output: a git closing its
-    /// stdout early, then hanging, is killed too (the FIFO it holds reaches
-    /// EOF) rather than waited for.
+    /// Runs `sh -c script` through [`run_within`] (timing out after 200ms),
+    /// `script` holding the FIFO `$1` open with every process it leaves:
+    /// whether it timed out, and whether the FIFO then reached EOF (all of
+    /// them were killed). The FIFO is opened (without blocking) before the
+    /// command starts, then made blocking: one no writer holds reads EOF,
+    /// whether the command was killed before it opened the FIFO or after.
     #[cfg(unix)]
-    #[test]
-    fn a_git_closing_its_output_early_still_times_out() {
-        let dir = crate::testutil::scratch_path("spm-early-eof");
+    fn timed_out_and_killed(name: &'static str, script: &str) -> (bool, bool) {
+        let dir = crate::testutil::scratch_path(name);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("held");
         assert!(Command::new("mkfifo")
@@ -454,17 +466,6 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            &format!(
-                "exec >&-; exec 3>'{}'; exec tail -f /dev/null",
-                fifo.display()
-            ),
-        ]);
-        // Opened (without blocking) before the command starts, then made
-        // blocking: a FIFO no writer holds reads EOF, whether the command was
-        // killed before it opened the FIFO or after.
         let mut held = std::os::unix::fs::OpenOptionsExt::custom_flags(
             std::fs::OpenOptions::new().read(true),
             libc::O_NONBLOCK,
@@ -480,22 +481,40 @@ mod tests {
                 libc::fcntl(fd, libc::F_GETFL) & !libc::O_NONBLOCK,
             );
         }
-        let (closed, eof) = mpsc::channel();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "sh"]).arg(&fifo);
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(run_within(cmd, "early-eof", Duration::from_millis(200)).is_err());
+            let _ = done.send(run_within(cmd, name, Duration::from_millis(200)).is_err());
         });
         let wait = Duration::from_secs(30);
-        assert_eq!(
-            finished.recv_timeout(wait),
-            Ok(true),
-            "the exit was waited for unbounded"
-        );
+        let timed_out = finished.recv_timeout(wait) == Ok(true);
+        let (closed, eof) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
         });
-        assert_eq!(eof.recv_timeout(wait), Ok(true));
+        let killed = eof.recv_timeout(wait) == Ok(true);
         std::fs::remove_dir_all(&dir).unwrap();
+        (timed_out, killed)
+    }
+
+    /// The timeout bounds git's exit, not only its output: a git closing its
+    /// stdout early, then hanging, is killed too rather than waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_closing_its_output_early_still_times_out() {
+        let script = "exec >&-; exec 3>\"$1\"; exec tail -f /dev/null";
+        assert_eq!(timed_out_and_killed("spm-early-eof", script), (true, true));
+    }
+
+    /// A git exiting while a helper it spawned still holds its stdout stays
+    /// registered (unreaped) until the output is collected, so the timeout
+    /// still kills its group, the helper included.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_outliving_git_is_killed_on_timeout() {
+        let script = "exec 3>\"$1\"; tail -f /dev/null & exit 0";
+        assert_eq!(timed_out_and_killed("spm-orphan", script), (true, true));
     }
 
     /// The connectivity/auth classifier matches English stderr verbatim, so git
