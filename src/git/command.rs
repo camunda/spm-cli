@@ -4,6 +4,8 @@
 
 #[cfg(unix)]
 use super::group;
+#[cfg(windows)]
+use super::job;
 use anyhow::{bail, Context, Result};
 use std::fmt;
 use std::io::Read;
@@ -235,18 +237,26 @@ fn run_within(mut cmd: Command, what: &str, timeout: Duration) -> Result<(ExitSt
     }
 }
 
-/// The bounded gits still running (by pid) and whether spm gave up on them.
+/// The bounded gits still running and whether spm gave up on them.
 /// Spawning, unregistering + reaping and abandoning each hold it, so none
 /// interleaves with another: an abandonment sees every git spawned, and
 /// never signals one already reaped (whose pid may be reused).
 struct Live {
     abandoned: bool,
-    pids: Vec<u32>,
+    gits: Vec<Registered>,
+}
+
+/// A bounded git: its pid and, on Windows, its job ([`job::Job::id`], open
+/// while registered: its [`Tree`] closes it only once unregistered).
+struct Registered {
+    pid: u32,
+    #[cfg(windows)]
+    job: usize,
 }
 
 static LIVE: Mutex<Live> = Mutex::new(Live {
     abandoned: false,
-    pids: Vec::new(),
+    gits: Vec::new(),
 });
 
 fn live() -> MutexGuard<'static, Live> {
@@ -258,8 +268,8 @@ fn live() -> MutexGuard<'static, Live> {
 pub fn abandon_remotes() {
     let mut live = live();
     live.abandoned = true;
-    for &pid in &live.pids {
-        kill_tree(pid);
+    for git in &live.gits {
+        kill_tree(git);
     }
 }
 
@@ -267,28 +277,22 @@ pub fn abandon_remotes() {
 /// (its pid may be reused): it is still in [`LIVE`] until then.
 fn kill_live(pid: u32) {
     let live = live();
-    if live.pids.contains(&pid) {
-        kill_tree(pid);
+    if let Some(git) = live.gits.iter().find(|git| git.pid == pid) {
+        kill_tree(git);
     }
 }
 
-/// Kill the git `pid` and every process it spawned: on Unix git itself and
-/// the process group it leads (see `group`); on Windows its tree by parent pid (a console Ctrl-C reaches every
-/// process there anyway). Only for a pid in [`LIVE`], so not yet reaped.
-fn kill_tree(pid: u32) {
+/// Kill a git and every process it spawned: on Unix the process group it
+/// leads (see `group`), on Windows its job (see `job`; a console Ctrl-C
+/// reaches every process there anyway). Only for one in [`LIVE`], so not yet
+/// reaped.
+fn kill_tree(git: &Registered) {
     #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(pid) {
+    if let Ok(pid) = i32::try_from(git.pid) {
         group::kill_group(pid);
     }
     #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    job::kill(git.job);
 }
 
 /// A git spm may give up on, registered in [`LIVE`] until reaped.
@@ -300,6 +304,10 @@ struct Tree {
     /// started without one.
     #[cfg(unix)]
     group: Option<group::Slot>,
+    /// Its job (Windows): every process it spawns is in it, killed when the
+    /// job is closed.
+    #[cfg(windows)]
+    job: Option<job::Job>,
     released: bool,
 }
 
@@ -314,14 +322,33 @@ impl Tree {
             .ok_or_else(|| std::io::Error::other("too many gits running: no process group free"))?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        #[cfg(windows)]
+        let job = job::Job::new()?;
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, job::SUSPENDED);
+        #[cfg(unix)]
         let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let mut child = cmd.spawn()?;
         #[cfg(unix)]
         group.hold(child.id());
-        live.pids.push(child.id());
+        #[cfg(windows)]
+        if let Err(err) = job.adopt(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        live.gits.push(Registered {
+            pid: child.id(),
+            #[cfg(windows)]
+            job: job.id(),
+        });
         Ok(Tree {
             child,
             #[cfg(unix)]
             group: Some(group),
+            #[cfg(windows)]
+            job: Some(job),
             released: false,
         })
     }
@@ -343,10 +370,13 @@ impl Tree {
         self.released = true;
         let mut live = live();
         let pid = self.child.id();
-        live.pids.retain(|&p| p != pid);
+        live.gits.retain(|git| git.pid != pid);
         #[cfg(unix)]
         drop(self.group.take());
-        self.child.wait()
+        let status = self.child.wait();
+        #[cfg(windows)]
+        drop(self.job.take());
+        status
     }
 }
 
@@ -446,6 +476,61 @@ mod tests {
         assert!(!ran.exists(), "git was started without a group");
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&helper_dir).unwrap();
+    }
+
+    /// A helper outliving its git is killed with it on Windows too: it is in
+    /// git's job, which a kill by parent pid (`taskkill /T`) cannot reach once
+    /// git has exited. The helper (a `ping` that `cmd` starts in the
+    /// background before exiting) holds the stdout pipe, which reaches EOF
+    /// only once every process holding it is dead.
+    #[cfg(windows)]
+    #[test]
+    fn a_helper_outliving_its_git_is_killed_with_its_job() {
+        use std::io::BufRead;
+        const BOUND: Duration = Duration::from_secs(60);
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/d", "/c", "start /b ping -n 600 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut tree = Tree::spawn(cmd).unwrap();
+        let pid = tree.child.id();
+        let out = tree.child.stdout.take().unwrap();
+        let (read_tx, read) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = std::io::BufReader::new(out);
+            let mut line = String::new();
+            while line.trim().is_empty() {
+                line.clear();
+                if out.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+            }
+            let _ = read_tx.send(line);
+            let _ = read_tx.send(format!("{:?}", out.read_to_end(&mut Vec::new())));
+        });
+        let (exit_tx, exit) = mpsc::channel();
+        std::thread::spawn(move || {
+            tree.exited().unwrap();
+            let _ = exit_tx.send(tree);
+        });
+        let started = read.recv_timeout(BOUND);
+        let exited = exit.recv_timeout(BOUND);
+        let (Ok(first), Ok(mut tree)) = (started, exited) else {
+            kill_live(pid);
+            panic!("the helper never started, or its parent never exited");
+        };
+        assert!(
+            first.contains("127.0.0.1"),
+            "not the helper's output: {first:?}"
+        );
+        kill_live(pid);
+        let eof = read.recv_timeout(BOUND);
+        tree.release().unwrap();
+        assert!(
+            eof.as_deref().is_ok_and(|eof| eof.starts_with("Ok(")),
+            "the helper outlived the kill: {eof:?}"
+        );
     }
 
     /// Killing an abandoned git kills the helpers it spawned too: one left
@@ -572,7 +657,7 @@ mod tests {
         drop(tree);
         assert_eq!(ready, Ok(()), "the command never opened the FIFO");
         assert!(
-            !live().pids.contains(&pid),
+            !live().gits.iter().any(|git| git.pid == pid),
             "the dropped git stayed registered"
         );
         assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));

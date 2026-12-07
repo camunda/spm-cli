@@ -124,6 +124,11 @@ const GUARDS: &[Guard] = &[
                 "src/selfupdate.rs",
                 "opens the update-check lock file to lock it; nothing is written",
             ),
+            (
+                "src/git/job.rs",
+                "owns the job, thread-snapshot and thread handles a bounded git \
+                 is started in (`OwnedHandle`); no file is opened",
+            ),
         ],
     },
     Guard {

@@ -6,6 +6,8 @@
 mod command;
 #[cfg(unix)]
 mod group;
+#[cfg(windows)]
+mod job;
 mod repository;
 mod transport;
 
