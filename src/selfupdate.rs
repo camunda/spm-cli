@@ -107,10 +107,9 @@ impl Check {
         let started = Started::new(notice_rx, git::abandon_remotes);
         let deadline = started.deadline;
         let worker = std::thread::Builder::new().spawn(move || {
-            let now = now();
             let latest = match claim(&cache, now) {
                 Claim::Known(latest) => latest,
-                Claim::Refresh(_lock) => {
+                Claim::Refresh { lock: _lock, now } => {
                     // git is killed before the deadline, however long the
                     // cache took: spm never exits leaving it running.
                     let left = deadline
@@ -276,16 +275,18 @@ enum Claim {
     /// It does not: the cache is fresh, or another run is refreshing it.
     Known(Option<semver::Version>),
     /// It does, holding the refresh lock (released when the file is dropped,
-    /// or the process exits) until the refresh ends.
-    Refresh(std::fs::File),
+    /// or the process exits) until the refresh ends, and records the check
+    /// at `now`.
+    Refresh { lock: std::fs::File, now: u64 },
 }
 
 /// Claim the refresh of a stale `cache`: take the refresh lock beside it
 /// without waiting (busy: another run is refreshing, so this one keeps what is
-/// known), re-read the cache under it (that run may just have finished), then
-/// move its check time to now, so a run killed mid-refresh is not retried on
-/// every start.
-fn claim(cache: &Path, now: u64) -> Claim {
+/// known), re-read the cache and the `clock` under it (that run may just have
+/// finished), then move its check time to now, so a run killed mid-refresh is
+/// not retried on every start.
+fn claim(cache: &Path, clock: impl Fn() -> u64) -> Claim {
+    let now = clock();
     let known = |record: Option<Cache>| Claim::Known(record.and_then(|r| r.latest()));
     match read(cache) {
         Some(record) if fresh(record.checked_at, now) => known(Some(record)),
@@ -293,6 +294,9 @@ fn claim(cache: &Path, now: u64) -> Claim {
             let Some(lock) = try_lock(&cache.with_file_name(LOCK_FILE)) else {
                 return known(stale);
             };
+            // Read the clock again under the lock: a refresh another run
+            // finished meanwhile is newer than the first reading.
+            let now = clock();
             match read(cache) {
                 Some(record) if fresh(record.checked_at, now) => known(Some(record)),
                 // A check this run cannot record would run again on every
@@ -300,7 +304,7 @@ fn claim(cache: &Path, now: u64) -> Claim {
                 stale => {
                     let latest = stale.and_then(|record| record.latest);
                     if save(cache, now, latest.clone()) {
-                        Claim::Refresh(lock)
+                        Claim::Refresh { lock, now }
                     } else {
                         Claim::Known(latest.and_then(|v| semver::Version::parse(&v).ok()))
                     }
@@ -445,11 +449,6 @@ mod tests {
         semver::Version::parse(s).unwrap()
     }
 
-    /// Runs starting together refresh once: the first claims the stale cache
-    /// and holds the refresh lock; another, finding the cache stale again
-    /// meanwhile, keeps its answer and leaves it alone rather than refresh too.
-    /// (A released lock is never re-taken here: a child another test forks
-    /// meanwhile could still hold it, #143.)
     /// A check the command never finished (a panic unwound past it) still
     /// kills the gits its worker runs: spm is exiting.
     #[test]
@@ -467,6 +466,11 @@ mod tests {
         assert!(ABANDONED.load(Ordering::SeqCst));
     }
 
+    /// Runs starting together refresh once: the first claims the stale cache
+    /// and holds the refresh lock; another, finding the cache stale again
+    /// meanwhile, keeps its answer and leaves it alone rather than refresh too.
+    /// (A released lock is never re-taken here: a child another test forks
+    /// meanwhile could still hold it, #143.)
     #[test]
     fn simultaneous_starts_refresh_once() {
         let home = crate::testutil::scratch_path("spm-update-claim");
@@ -474,17 +478,49 @@ mod tests {
         save(&cache, 1, Some("1.0.0".into()));
         let now = 1 + TTL.as_secs() + 1;
 
-        let first = claim(&cache, now);
-        assert!(matches!(first, Claim::Refresh(_)));
+        let first = claim(&cache, || now);
+        assert!(matches!(first, Claim::Refresh { now: at, .. } if at == now));
         assert_eq!(read(&cache).unwrap().checked_at, now);
 
         save(&cache, 1, Some("1.0.0".into()));
-        match claim(&cache, now) {
+        match claim(&cache, || now) {
             Claim::Known(latest) => assert_eq!(latest, Some(v("1.0.0"))),
-            Claim::Refresh(_) => panic!("refreshed while another run holds the lock"),
+            Claim::Refresh { .. } => panic!("refreshed while another run holds the lock"),
         }
         assert_eq!(read(&cache).unwrap().checked_at, 1);
         drop(first);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A run that read the time before another run refreshed the cache (and
+    /// released the lock) finds that refresh, newer than its own reading,
+    /// fresh once it holds the lock: it neither checks again nor records an
+    /// older check time.
+    #[test]
+    fn a_refresh_finished_while_claiming_is_fresh() {
+        use std::cell::Cell;
+        let home = crate::testutil::scratch_path("spm-update-overlap");
+        let cache = home.join(CACHE_FILE);
+        save(&cache, 1, Some("1.0.0".into()));
+        let before = 1 + TTL.as_secs() + 1;
+        let other = before + 5;
+        let readings = Cell::new(0);
+        let clock = || {
+            readings.set(readings.get() + 1);
+            if readings.get() == 1 {
+                // The other run refreshes between this reading and the lock.
+                save(&cache, other, Some("2.0.0".into()));
+                before
+            } else {
+                other + 1
+            }
+        };
+
+        match claim(&cache, clock) {
+            Claim::Known(latest) => assert_eq!(latest, Some(v("2.0.0"))),
+            Claim::Refresh { .. } => panic!("refreshed again over a newer check"),
+        }
+        assert_eq!(read(&cache).unwrap().checked_at, other);
         std::fs::remove_dir_all(&home).unwrap();
     }
 
