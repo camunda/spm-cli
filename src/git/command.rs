@@ -273,14 +273,12 @@ fn kill_live(pid: u32) {
 }
 
 /// Kill the git `pid` and every process it spawned: on Unix git itself and
-/// the process group it leads (see `group`; it leads none when every slot was
-/// taken); on Windows its tree by parent pid (a console Ctrl-C reaches every
+/// the process group it leads (see `group`); on Windows its tree by parent pid (a console Ctrl-C reaches every
 /// process there anyway). Only for a pid in [`LIVE`], so not yet reaped.
 fn kill_tree(pid: u32) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(pid) {
         group::kill_group(pid);
-        group::kill_process(pid);
     }
     #[cfg(windows)]
     {
@@ -298,7 +296,8 @@ fn kill_tree(pid: u32) {
 /// killed and reaped.
 struct Tree {
     child: Child,
-    /// Its group, registered for the signal handlers (Unix).
+    /// Its group, registered for the signal handlers (Unix): a git is not
+    /// started without one.
     #[cfg(unix)]
     group: Option<group::Slot>,
     released: bool,
@@ -311,21 +310,18 @@ impl Tree {
             return Err(std::io::Error::other("spm is exiting: git not started"));
         }
         #[cfg(unix)]
-        let group = group::Slot::reserve();
+        let group = group::Slot::reserve()
+            .ok_or_else(|| std::io::Error::other("too many gits running: no process group free"))?;
         #[cfg(unix)]
-        if group.is_some() {
-            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        }
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let child = cmd.spawn()?;
         #[cfg(unix)]
-        if let Some(group) = &group {
-            group.hold(child.id());
-        }
+        group.hold(child.id());
         live.pids.push(child.id());
         Ok(Tree {
             child,
             #[cfg(unix)]
-            group,
+            group: Some(group),
             released: false,
         })
     }
@@ -428,6 +424,28 @@ mod tests {
             git_remote_within(&url, &ls_remote_args(&url), Duration::from_millis(200)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With every group slot taken, a git is not started at all rather than
+    /// in spm's group, where a timeout or an interruption would leave its
+    /// helpers running. Its helper would record that it ran.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_without_a_group_slot_is_not_started() {
+        let dir = crate::testutil::scratch_path("spm-no-slot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = dir.join("ran");
+        let (helper_dir, url) = hanging_remote(&format!("touch '{}'", ran.display()));
+        group::slots_full_on_this_thread();
+        let err =
+            git_remote_within(&url, &ls_remote_args(&url), Duration::from_secs(5)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no process group free"),
+            "{err:#}"
+        );
+        assert!(!ran.exists(), "git was started without a group");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&helper_dir).unwrap();
     }
 
     /// Killing an abandoned git kills the helpers it spawned too: one left

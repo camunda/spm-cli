@@ -8,9 +8,10 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Once;
 
-/// The most groups alive at once; a run that finds no free slot stays in
-/// spm's group (helpers then survive a timeout, but never an interruption).
-const SLOTS: usize = 4;
+/// The most groups alive at once (spm runs one such git at a time); a git
+/// that finds no free slot is not started, rather than left in spm's group
+/// where a timeout or an interruption would leave its helpers running.
+const SLOTS: usize = 64;
 
 /// Each slot: `0` free, `-1` reserved before the spawn, else the group id.
 static GROUPS: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
@@ -37,6 +38,10 @@ impl Slot {
     pub(super) fn reserve() -> Option<Slot> {
         static HANDLERS: Once = Once::new();
         HANDLERS.call_once(install);
+        #[cfg(test)]
+        if FULL.with(std::cell::Cell::get) {
+            return None;
+        }
         let slot = (0..SLOTS)
             .find(|&i| {
                 GROUPS[i]
@@ -102,20 +107,24 @@ pub(super) fn exited(pid: u32) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set by [`slots_full_on_this_thread`]: [`Slot::reserve`] finds none.
+    static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every slot look taken to the calling thread's reservations, without
+/// touching the slots concurrent tests use.
+#[cfg(test)]
+pub(super) fn slots_full_on_this_thread() {
+    FULL.with(|full| full.set(true));
+}
+
 fn dying() -> libc::c_int {
     DYING.load(Ordering::SeqCst)
 }
 
 /// Kill the group `group` leads (a no-op for an id that is not a group's).
-/// Kill the process `pid` itself (a git leading no group: every slot was
-/// taken).
-pub(super) fn kill_process(pid: i32) {
-    if pid > 0 {
-        // SAFETY: `kill` only sends a signal.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
-}
-
 pub(super) fn kill_group(group: i32) {
     if group > 0 {
         // SAFETY: `kill` only sends a signal (async-signal-safe); a negative
