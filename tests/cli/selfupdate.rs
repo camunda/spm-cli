@@ -272,17 +272,14 @@ fn a_git_config_that_blocks_cannot_outlive_the_command() {
         .expect("git config outlived the command");
 }
 
-/// Interrupting spm kills the check's git and the helpers it spawned, though
-/// they run in a process group of their own (out of the terminal's Ctrl-C):
-/// spm forwards the signal, then dies of it as before. The helper holds a FIFO
-/// open, so the FIFO reaches EOF only once they are all dead; spm is
-/// interrupted only once the helper holds it, with a timeout far past that.
+/// `spm list` whose check's helper holds a FIFO open, signalled with
+/// `signal` once the helper holds it (a check `timeout` seconds long; `ignored`
+/// is inherited as ignored, as under `nohup`): spm's output, and whether the
+/// FIFO then reached EOF (every process holding it is dead).
 #[cfg(unix)]
-#[test]
-fn an_interrupted_command_kills_the_check_in_flight() {
+fn signalled_mid_check(signal: &str, timeout: &str, ignored: Option<&str>) -> (Output, bool) {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::process::ExitStatusExt;
     let sb = Sandbox::new();
     let fifo = sb.root.join("held");
     mkfifo(&fifo);
@@ -303,23 +300,76 @@ fn an_interrupted_command_kills_the_check_in_flight() {
         opened.send(()).unwrap();
         let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
     });
-    let child = checking_command(&sb, &format!("ext::{}", helper.display()), &["list"])
-        .env("SPM_TEST_CHECK_TIMEOUT", "600")
+    let mut spm = checking_command(&sb, &format!("ext::{}", helper.display()), &["list"]);
+    spm.env("SPM_TEST_CHECK_TIMEOUT", timeout)
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "protocol.ext.allow")
         .env("GIT_CONFIG_VALUE_0", "always")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    if let Some(ignored) = ignored {
+        // `sh` ignores it, then becomes spm, which inherits the disposition.
+        let mut sh = Command::new("sh");
+        sh.args(["-c", &format!("trap '' {ignored}; exec \"$0\" \"$@\"")])
+            .arg(spm.get_program())
+            .args(spm.get_args())
+            .current_dir(spm.get_current_dir().unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in spm.get_envs() {
+            match value {
+                Some(value) => sh.env(key, value),
+                None => sh.env_remove(key),
+            };
+        }
+        spm = sh;
+    }
+    let child = spm.spawn().unwrap();
     let ready = is_open.recv_timeout(Duration::from_secs(60));
-    let interrupted = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+    let signalled = Command::new("kill")
+        .args([&format!("-{signal}"), &child.id().to_string()])
         .status()
         .unwrap();
-    let out = exited(child).expect("spm outlived its interrupt");
+    let out = exited(child).expect("spm outlived its signal and its check");
     assert_eq!(ready, Ok(()), "the helper never opened the FIFO");
-    assert!(interrupted.success());
-    assert_eq!(out.status.signal(), Some(2), "{}", stderr(&out));
-    assert_eq!(eof.recv_timeout(Duration::from_secs(30)), Ok(true));
+    assert!(signalled.success());
+    (out, eof.recv_timeout(Duration::from_secs(30)) == Ok(true))
+}
+
+/// Interrupting spm kills the check's git and the helpers it spawned, though
+/// they run in a process group of their own (out of the terminal's Ctrl-C):
+/// spm forwards every signal that would end it, then dies of it as before.
+/// The check's deadline is far past the test's bound.
+#[cfg(unix)]
+#[test]
+fn a_terminating_signal_kills_the_check_in_flight() {
+    use std::os::unix::process::ExitStatusExt;
+    for (signal, number) in [("INT", 2), ("TERM", 15), ("HUP", 1), ("QUIT", 3)] {
+        let (out, killed) = signalled_mid_check(signal, "600", None);
+        assert_eq!(
+            out.status.signal(),
+            Some(number),
+            "{signal}: {}",
+            stderr(&out)
+        );
+        assert!(killed, "{signal}: the check's helper outlived spm");
+    }
+}
+
+/// A signal spm inherited as ignored (`nohup`, `trap ''`) stays ignored: spm
+/// does not die of it, and the check still ends at its deadline, its
+/// helpers killed.
+#[cfg(unix)]
+#[test]
+fn an_ignored_signal_stays_ignored_during_a_check() {
+    use std::os::unix::process::ExitStatusExt;
+    let (out, killed) = signalled_mid_check("INT", "3", Some("INT"));
+    // It ran to its end (no ai.json here), as without the signal.
+    assert_eq!(out.status.signal(), None, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("no ai.json found"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(killed, "the check's helper outlived its deadline");
 }

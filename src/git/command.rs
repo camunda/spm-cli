@@ -484,14 +484,13 @@ mod tests {
         std::fs::remove_dir_all(&helper_dir).unwrap();
     }
 
-    /// A helper outliving its git is killed with it on Windows too: it is in
-    /// git's job, which a kill by parent pid (`taskkill /T`) cannot reach once
-    /// git has exited. The helper (a `ping` that `cmd` starts in the
-    /// background before exiting) holds the stdout pipe, which reaches EOF
-    /// only once every process holding it is dead.
+    /// Starts a helper outliving its git on Windows (a `ping` that `cmd`
+    /// starts in the background before exiting), ends the git with `end` once
+    /// it has exited, and returns whether the helper then died. The helper
+    /// holds the stdout pipe, which reaches EOF only once every process
+    /// holding it is dead; every wait is bounded.
     #[cfg(windows)]
-    #[test]
-    fn a_helper_outliving_its_git_is_killed_with_its_job() {
+    fn helper_killed_by(end: fn(&mut Tree)) -> bool {
         use std::io::BufRead;
         const BOUND: Duration = Duration::from_secs(60);
         let mut cmd = Command::new("cmd");
@@ -530,13 +529,33 @@ mod tests {
             first.contains("127.0.0.1"),
             "not the helper's output: {first:?}"
         );
-        kill_live(pid);
+        end(&mut tree);
         let eof = read.recv_timeout(BOUND);
-        tree.release().unwrap();
-        assert!(
-            eof.as_deref().is_ok_and(|eof| eof.starts_with("Ok(")),
-            "the helper outlived the kill: {eof:?}"
-        );
+        if !tree.released {
+            tree.release().unwrap();
+        }
+        eof.as_deref().is_ok_and(|eof| eof.starts_with("Ok("))
+    }
+
+    /// A helper outliving its git is killed with it on Windows too: it is in
+    /// git's job, which a kill by parent pid (`taskkill /T`) cannot reach once
+    /// git has exited.
+    #[cfg(windows)]
+    #[test]
+    fn a_helper_outliving_its_git_is_killed_with_its_job() {
+        let kill = |tree: &mut Tree| kill_live(tree.child.id());
+        assert!(helper_killed_by(kill), "the helper outlived the kill");
+    }
+
+    /// Releasing a finished git closes its job, killing what it left there,
+    /// as killing its group does on Unix.
+    #[cfg(windows)]
+    #[test]
+    fn a_helper_left_by_a_finished_git_is_killed_with_its_job_on_release() {
+        let release = |tree: &mut Tree| {
+            tree.release().unwrap();
+        };
+        assert!(helper_killed_by(release), "the helper outlived the release");
     }
 
     /// Killing an abandoned git kills the helpers it spawned too: one left
