@@ -323,7 +323,14 @@ impl Tree {
         let group = group::Slot::reserve()
             .ok_or_else(|| std::io::Error::other("too many gits running: no process group free"))?;
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+            let launch = group.launch();
+            // SAFETY: runs in the forked child after std's `setpgid`, so the
+            // child leads its group; `publish` is async-signal-safe.
+            unsafe { cmd.pre_exec(move || launch.publish()) };
+        }
         #[cfg(windows)]
         let job = job::Job::new()?;
         #[cfg(windows)]
@@ -628,6 +635,181 @@ mod tests {
         assert!(began, "the launch never began");
         assert!(registry_free, "a stalled launch held the registry");
         assert_eq!(spawned.recv_timeout(Duration::from_secs(30)), Ok(true));
+    }
+
+    /// Where [`stalled_launch_in_a_helper`] runs its stalled launch (unset: a
+    /// no-op test).
+    #[cfg(unix)]
+    const STALLED_LAUNCH: &str = "SPM_TEST_STALLED_LAUNCH";
+
+    /// The process [`a_signal_during_a_stalled_launch_ends_spm`] signals: it
+    /// launches `sh` stalled in its `pre_exec`, which opens `began` for
+    /// writing (left open, so its reader sees EOF only once the child is
+    /// gone), then waits for a writer on `go`.
+    #[cfg(unix)]
+    #[test]
+    fn stalled_launch_in_a_helper() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+        let Some(dir) = std::env::var_os(STALLED_LAUNCH).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let path =
+            |name: &str| std::ffi::CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
+        let (began, go) = (path("began"), path("go"));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("echo ran > '{}'", dir.join("ran").display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe calls on paths built before the fork.
+        unsafe {
+            cmd.pre_exec(move || {
+                let byte = 0u8;
+                let held = libc::open(began.as_ptr(), libc::O_WRONLY);
+                libc::write(held, std::ptr::from_ref(&byte).cast(), 1);
+                libc::close(libc::open(go.as_ptr(), libc::O_RDONLY));
+                Ok(())
+            });
+        }
+        let _ = Tree::spawn(cmd).map(drop);
+    }
+
+    /// A terminating signal ends spm even while a launch is stalled before
+    /// git is exec'd (its group not known yet), and the launch then gives
+    /// up rather than exec git after spm is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_during_a_stalled_launch_ends_spm() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = crate::testutil::scratch_path("spm-stalled-launch");
+        std::fs::create_dir_all(&dir).unwrap();
+        for fifo in ["began", "go"] {
+            assert!(Command::new("mkfifo")
+                .arg(dir.join(fifo))
+                .status()
+                .unwrap()
+                .success());
+        }
+        /// Kills an unreaped helper and lets a stalled launch go on, on
+        /// every path out of the test.
+        struct Cleanup {
+            helper: Option<std::process::Child>,
+            go: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(mut helper) = self.helper.take() {
+                    let _ = helper.kill();
+                    let _ = helper.wait();
+                }
+                let go = self.go.clone();
+                std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(go)));
+            }
+        }
+        let helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "git::command::tests::stalled_launch_in_a_helper"])
+            .env(STALLED_LAUNCH, &dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = helper.id();
+        let mut cleanup = Cleanup {
+            helper: Some(helper),
+            go: dir.join("go"),
+        };
+        let (began_tx, began) = mpsc::channel();
+        let (gone_tx, gone) = mpsc::channel();
+        let began_path = dir.join("began");
+        std::thread::spawn(move || {
+            let mut held = std::fs::File::open(began_path).unwrap();
+            let _ = began_tx.send(held.read_exact(&mut [0u8]).is_ok());
+            let _ = gone_tx.send(held.read_to_end(&mut Vec::new()).is_ok());
+        });
+        assert_eq!(began.recv_timeout(Duration::from_secs(30)), Ok(true));
+        // SAFETY: signals the helper, unreaped until `cleanup` takes it.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), libc::SIGTERM) };
+        let (exited_tx, exited) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = exited_tx.send(group::exited(pid).is_ok());
+        });
+        let ended = match exited.recv_timeout(Duration::from_secs(30)) {
+            Ok(true) => cleanup
+                .helper
+                .take()
+                .and_then(|mut helper| helper.wait().ok())
+                .and_then(|status| status.signal()),
+            _ => None,
+        };
+        drop(cleanup);
+        let child_gone = gone.recv_timeout(Duration::from_secs(30));
+        let ran = dir.join("ran").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            ended,
+            Some(libc::SIGTERM),
+            "a stalled launch kept spm alive"
+        );
+        assert_eq!(child_gone, Ok(true), "the launching child never ended");
+        assert!(!ran, "a launch exec'd git after spm died");
+    }
+
+    /// The handler spares a group whose leader spm already reaped: a launch
+    /// whose exec failed is reaped while its group is still published, and
+    /// the id may name another process's group by then. Here the reaped
+    /// leader left a member behind, which must live on to answer `go`.
+    #[cfg(unix)]
+    #[test]
+    fn the_handler_spares_a_group_whose_leader_was_reaped() {
+        use std::os::unix::process::CommandExt;
+        let dir = crate::testutil::scratch_path("spm-reaped-leader");
+        std::fs::create_dir_all(&dir).unwrap();
+        for fifo in ["go", "out"] {
+            assert!(Command::new("mkfifo")
+                .arg(dir.join(fifo))
+                .status()
+                .unwrap()
+                .success());
+        }
+        let (go, out) = (dir.join("go"), dir.join("out"));
+        let mut leader = Command::new("sh");
+        leader
+            .arg("-c")
+            .arg(format!(
+                "(read x < '{}'; echo alive > '{}') &",
+                go.display(),
+                out.display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut leader = leader.spawn().unwrap();
+        let group = i32::try_from(leader.id()).unwrap();
+        assert!(leader.wait().unwrap().success());
+        group::kill_child_group(group);
+        let (said_tx, said) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = String::new();
+            let _ = std::fs::File::open(out).and_then(|mut out| out.read_to_string(&mut said));
+            let _ = said_tx.send(said);
+        });
+        std::thread::spawn(move || {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(go)
+                .and_then(|mut go| std::io::Write::write_all(&mut go, b"go\n"));
+        });
+        let said = said.recv_timeout(Duration::from_secs(30));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            said.as_deref(),
+            Ok("alive\n"),
+            "the handler killed a reaped leader's group"
+        );
     }
 
     /// Killing an abandoned git kills the helpers it spawned too: one left
