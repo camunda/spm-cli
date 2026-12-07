@@ -365,12 +365,18 @@ impl Tree {
     }
 
     /// Unregister and reap git together (it has exited, or is being given up
-    /// on): nothing can signal its pid once reused.
+    /// on): nothing can signal its pid once reused. What it left running is
+    /// killed first — on Unix its group (git, unreaped, still names it), on
+    /// Windows by closing its job — as nothing could reach it afterwards.
     fn release(&mut self) -> std::io::Result<ExitStatus> {
         self.released = true;
         let mut live = live();
         let pid = self.child.id();
         live.gits.retain(|git| git.pid != pid);
+        #[cfg(unix)]
+        if let Ok(group) = i32::try_from(pid) {
+            group::kill_group(group);
+        }
         #[cfg(unix)]
         drop(self.group.take());
         let status = self.child.wait();
@@ -571,18 +577,18 @@ mod tests {
         std::fs::remove_dir_all(&remote).unwrap();
     }
 
-    /// Runs `sh -c script` through [`run_within`] (timing out after 200ms),
+    /// Runs `sh -c script` through [`run_within`] (timing out after `timeout`),
     /// `script` holding the FIFO `$1` open with every process it leaves:
     /// whether it timed out, and whether the FIFO then reached EOF (all of
     /// them were killed). The FIFO is opened (without blocking) before the
     /// command starts, then made blocking: one no writer holds reads EOF,
     /// whether the command was killed before it opened the FIFO or after.
     #[cfg(unix)]
-    fn timed_out_and_killed(name: &'static str, script: &str) -> (bool, bool) {
+    fn timed_out_and_killed(name: &'static str, script: &str, timeout: Duration) -> (bool, bool) {
         let (dir, cmd, held) = holding_fifo(name, script);
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(run_within(cmd, name, Duration::from_millis(200)).is_err());
+            let _ = done.send(run_within(cmd, name, timeout).is_err());
         });
         let timed_out = finished.recv_timeout(Duration::from_secs(30)) == Ok(true);
         let killed = all_closed(held);
@@ -670,7 +676,10 @@ mod tests {
     #[test]
     fn a_git_closing_its_output_early_still_times_out() {
         let script = "exec >&-; exec 3>\"$1\"; exec tail -f /dev/null";
-        assert_eq!(timed_out_and_killed("spm-early-eof", script), (true, true));
+        assert_eq!(
+            timed_out_and_killed("spm-early-eof", script, Duration::from_millis(200)),
+            (true, true)
+        );
     }
 
     /// A git exiting while a helper it spawned still holds its stdout stays
@@ -680,7 +689,25 @@ mod tests {
     #[test]
     fn a_helper_outliving_git_is_killed_on_timeout() {
         let script = "exec 3>\"$1\"; tail -f /dev/null & exit 0";
-        assert_eq!(timed_out_and_killed("spm-orphan", script), (true, true));
+        assert_eq!(
+            timed_out_and_killed("spm-orphan", script, Duration::from_millis(200)),
+            (true, true)
+        );
+    }
+
+    /// A helper left behind by a git that exited and whose output was
+    /// collected (it let go of stdout) is killed when git is released, as
+    /// closing its job does on Windows: once unregistered, neither a timeout
+    /// nor an abandonment could reach it. The deadline is generous: git
+    /// finishes at once, and must not be mistaken for a hung one.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_left_by_a_finished_git_is_killed_on_release() {
+        let script = "exec 3>\"$1\"; tail -f /dev/null >/dev/null & exit 0";
+        assert_eq!(
+            timed_out_and_killed("spm-left", script, Duration::from_secs(30)),
+            (false, true)
+        );
     }
 
     /// The connectivity/auth classifier matches English stderr verbatim, so git
