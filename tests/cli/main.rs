@@ -32,6 +32,7 @@ mod policy;
 mod protocol;
 mod ranges;
 mod scan;
+mod selfupdate;
 mod source;
 mod targets;
 mod transitive;

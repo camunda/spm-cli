@@ -62,6 +62,21 @@ pub fn remote_refs(url: &str, refspecs: &[&str]) -> Result<BTreeMap<String, Stri
     })
 }
 
+/// The names of the remote's tags (`v1.2.0`, not `refs/tags/v1.2.0`), in one
+/// `ls-remote`. Contacts `url` exactly as given — no `--protocol` rewrite or
+/// fallback, which belong to the command's own remotes — and only through the
+/// machine source policy ([`crate::policy::gate_machine`]), so the outcome does
+/// not depend on the command running alongside.
+pub fn remote_tags(url: &str) -> Result<Vec<String>> {
+    reject_option_like("repository URL", url)?;
+    crate::policy::gate_machine(url)?;
+    let out = git_remote(url, &["ls-remote", "--tags", url], None)?;
+    Ok(parse_ref_shas(&out)
+        .into_keys()
+        .filter_map(|r| r.strip_prefix("refs/tags/").map(str::to_string))
+        .collect())
+}
+
 /// Parse `ls-remote` output (`<sha>\t<ref>` lines) into `ref -> sha`, letting a
 /// `<ref>^{}` peel line override the tag-object SHA whichever order they come in.
 fn parse_ref_shas(out: &str) -> BTreeMap<String, String> {

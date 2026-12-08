@@ -17,6 +17,7 @@ mod target;
 mod update;
 mod verdict;
 
+use crate::selfupdate;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use common::{JsonArg, ScopeArg, TargetParser, TransportArgs, VersionArg};
@@ -275,10 +276,44 @@ enum TargetCommand {
     },
 }
 
-pub fn run() -> Result<()> {
+impl Command {
+    /// Whether this run checks for a newer spm (see [`selfupdate`]): only a
+    /// command that contacts remotes anyway, so offline and read-only ones
+    /// never touch the network for it; and not with machine-readable output
+    /// (`--json`) or for the CI gate (`install --locked`). Every command is
+    /// listed, so a new one decides.
+    fn checks_for_updates(&self) -> bool {
+        match self {
+            Command::Add { .. } | Command::Update { .. } => true,
+            Command::Install { locked, .. } => !locked,
+            Command::Outdated { output, .. } => !output.json,
+            Command::Doctor { online, output, .. } => *online && !output.json,
+            Command::Init { .. }
+            | Command::List { .. }
+            | Command::Status { .. }
+            | Command::Scan { .. }
+            | Command::Target { .. }
+            | Command::Remove { .. }
+            | Command::Link { .. }
+            | Command::Unlink { .. }
+            | Command::Clean { .. }
+            | Command::Prune { .. } => false,
+        }
+    }
+}
+
+/// Run the command line. Also returns the update check started with it, for
+/// the caller to finish (see [`selfupdate::Check::finish`]) once it reported
+/// the outcome, so the notice comes last, whether or not the command failed.
+pub fn run() -> (Result<()>, selfupdate::Check) {
     let cli = Cli::parse();
+    let check = selfupdate::Check::start(cli.command.checks_for_updates());
+    (dispatch(cli.command), check)
+}
+
+fn dispatch(command: Command) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    match cli.command {
+    match command {
         Command::Init { targets, scope } => init::init(&scope.resolve(&cwd), targets),
         Command::Add {
             git,

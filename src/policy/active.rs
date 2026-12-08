@@ -27,6 +27,14 @@ pub fn gate(git: &str) -> Result<()> {
     }
 }
 
+/// The backstop for spm's own release repository (the update check, see
+/// `crate::selfupdate`): only the machine layer applies — a project's
+/// `allowedSources` governs its dependencies, not spm itself — so the outcome
+/// does not depend on whether, or which, command activated a policy.
+pub fn gate_machine(git: &str) -> Result<()> {
+    fallback()?.check(git)
+}
+
 /// Whether any policy layer is in force for this process — the active one, or
 /// else the machine layer (a machine policy that fails to load counts as in
 /// force: fail closed). Lets the git layer tighten transport behavior (no HTTP

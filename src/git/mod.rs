@@ -10,6 +10,6 @@ mod transport;
 pub use command::version;
 pub use repository::{
     default_branch, fetch_commit, is_at_commit, is_ignored, is_tracked, ls_remote, probe,
-    remote_ref_names, remote_refs, Reach,
+    remote_ref_names, remote_refs, remote_tags, Reach,
 };
 pub use transport::{contacts_over_ssh, set_transport, Transport};

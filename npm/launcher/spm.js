@@ -44,7 +44,12 @@ if (!binary) {
   );
 }
 
-const result = spawnSync(binary, process.argv.slice(2), { stdio: "inherit" });
+// `SPM_INSTALL_CHANNEL=npm` tells the binary it was installed through npm, so
+// its update notice suggests `npm i -g @camunda8/spm@latest`.
+const result = spawnSync(binary, process.argv.slice(2), {
+  stdio: "inherit",
+  env: { ...process.env, SPM_INSTALL_CHANNEL: "npm" },
+});
 
 if (result.error) {
   fail(`failed to launch binary: ${result.error.message}`);

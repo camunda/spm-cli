@@ -40,6 +40,7 @@ flowchart TD
   cli --> resolver
   cli --> scan
   cli --> scope
+  cli --> selfupdate
   cli --> shell
   cli --> skillcheck
   cli --> store
@@ -99,6 +100,10 @@ flowchart TD
   scan --> fsutil
   scan --> jsonutil
   scope --> paths
+  selfupdate --> git
+  selfupdate --> paths
+  selfupdate --> shell
+  selfupdate --> version
   skillcheck --> fsutil
   store --> git
   store --> lockfile

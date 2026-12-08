@@ -242,6 +242,11 @@ const GUARDS: &[Guard] = &[
             ("src/cli/update.rs", "`spm update`'s summary line"),
             ("src/cli/link.rs", "`spm link`/`unlink`'s summary lines"),
             ("src/cli/init.rs", "`spm init`'s summary lines"),
+            (
+                "src/selfupdate.rs",
+                "only asks whether stdout is a terminal (the update check's gate); \
+                 never writes to it",
+            ),
             ("src/cli/clean.rs", "`spm clean`/`prune`'s report"),
             ("src/cli/target.rs", "`spm target`'s report and prompt"),
             (

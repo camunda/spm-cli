@@ -1,19 +1,19 @@
-// The distribution matrix: rust target -> npm (os, cpu) + binary filename.
-// `os`/`cpu` must match Node's process.platform / process.arch so npm installs
-// exactly the right optional dependency and the launcher can resolve it.
+// The distribution matrix: rust target -> npm (os, cpu), binary filename and
+// GitHub Release asset name. `os`/`cpu` must match Node's process.platform /
+// process.arch so npm installs exactly the right optional dependency and the
+// launcher can resolve it.
 //
-// Single source of truth for every consumer of the release binaries: the npm
-// packages (npm/build.mjs) and the GitHub Action (action/lib/setup.mjs, action/stage-release.mjs).
-// action/test/release.test.mjs fails if release.yml's build matrix drifts from it.
-export const TARGETS = [
-  { rustTarget: "x86_64-unknown-linux-gnu", os: "linux", cpu: "x64", exe: "spm" },
-  { rustTarget: "aarch64-unknown-linux-gnu", os: "linux", cpu: "arm64", exe: "spm" },
-  { rustTarget: "x86_64-apple-darwin", os: "darwin", cpu: "x64", exe: "spm" },
-  { rustTarget: "aarch64-apple-darwin", os: "darwin", cpu: "arm64", exe: "spm" },
-  { rustTarget: "x86_64-pc-windows-msvc", os: "win32", cpu: "x64", exe: "spm.exe" },
-];
+// targets.json is the single source of truth for every consumer of the release
+// binaries: the npm packages (npm/build.mjs), the GitHub Action
+// (action/lib/setup.mjs, action/stage-release.mjs) and the binary's update
+// notice (src/selfupdate.rs embeds the file). action/test/release.test.mjs fails
+// if release.yml's build matrix or asset naming drifts from it, and
+// action/test/selfupdate.test.mjs if the notice names an asset otherwise.
+import { readFileSync } from "node:fs";
+
+export const TARGETS = JSON.parse(readFileSync(new URL("./targets.json", import.meta.url), "utf8"));
 
 /// The GitHub Release asset name of a target's binary (`spm-<target>[.exe]`).
 export function assetName(t) {
-  return `spm-${t.rustTarget}${t.exe.endsWith(".exe") ? ".exe" : ""}`;
+  return t.asset;
 }

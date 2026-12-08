@@ -579,6 +579,16 @@ configured, any source is accepted.
 - Never edit the policy (either layer) to get a dependency in on the user's
   behalf. Tell the user which layer denied which source and let them decide.
 
+## Update notice
+
+A notice like `spm 0.13.0 is available (you have 0.12.0). Update with: ...`
+on stderr means a newer spm release exists; it never changes the command's
+stdout or exit status, so do not treat it as an error. Tell the user and show
+the command it suggests, but do not update spm on their behalf. Only `add`,
+`install` (not `--locked`), `update`, `outdated` and `doctor --online` check;
+never with `--json`, when stdout or stderr is not a terminal or `CI` is set. Set
+`SPM_NO_UPDATE_CHECK=1` to turn it off.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |

@@ -27,7 +27,7 @@ mod pattern;
 mod source;
 mod testutil;
 
-pub use active::{activate, gate, restricts};
+pub use active::{activate, gate, gate_machine, restricts};
 pub use pattern::validate_patterns;
 
 use anyhow::{bail, Result};
