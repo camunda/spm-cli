@@ -641,8 +641,8 @@ To override the gate for content you trust (or a false positive), set
 
 ## Update notice
 
-When a newer `spm` release exists, every command prints one notice to stderr
-after its own output (also when the command failed):
+When a newer `spm` release exists, the commands that check print one notice
+to stderr after their own output (also when the command failed):
 
 ```
 spm 0.13.0 is available (you have 0.12.0). Update with:
@@ -659,20 +659,19 @@ releases are built from), or `cargo install spm-cli` on a platform without one.
 - The newest release is the highest `vX.Y.Z` tag of
   `https://github.com/camunda/spm-cli`, read with one `git ls-remote --tags`;
   pre-release tags are ignored.
-- The answer is cached in `$SPM_HOME/update-check.json` for 24 hours. A failed
-  check (offline, unreachable, timed out) is silent and cached as well, so it
-  is not retried on every run. While the cache is fresh, no network is used.
-- A refresh runs alongside the command and is bounded: git is killed after 2
-  seconds, and the command waits for it at most 2.5 seconds after it started.
-  A refresh first claims the cache, so concurrent runs do not check too. The
-  check never changes stdout or the exit status.
+- Only commands that contact remotes anyway check: `spm add`, `spm install`
+  (not `--locked`), `spm update`, `spm outdated` and `spm doctor --online`.
+  Offline and read-only commands never touch the network for it.
+- The check runs alongside the command; once the command is done it waits for
+  it at most 1 second, then prints the notice or nothing. A failed or slow
+  check is silent, and a slow `git` is left to finish on its own. The check
+  never changes stdout or the exit status.
 - It only passes the machine source policy (`SPM_POLICY` /
   `$SPM_HOME/policy.json`); a project's `allowedSources` does not apply to spm's
   own repository. A machine policy that denies it skips the check.
-- It is skipped when stderr is not a terminal, when `CI` is set (to any value), with
+- It is skipped when stdout or stderr is not a terminal, when `CI` is set (to any value), with
   `SPM_NO_UPDATE_CHECK=1` (any value but `0`/`false`/`no`/`off`), for `--json`
-  output, for `spm install --locked`, for `spm doctor` without `--online`, and
-  in development (debug) builds.
+  output, and in development (debug) builds.
 
 ## Machine-readable output (`--json`)
 

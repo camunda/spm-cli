@@ -120,15 +120,6 @@ const GUARDS: &[Guard] = &[
                 "src/pathid.rs",
                 "opens a read-only Windows handle to query a file's identity",
             ),
-            (
-                "src/selfupdate.rs",
-                "opens the update-check lock file to lock it; nothing is written",
-            ),
-            (
-                "src/git/job.rs",
-                "owns the job, thread-snapshot and thread handles a bounded git \
-                 is started in (`OwnedHandle`); no file is opened",
-            ),
         ],
     },
     Guard {
@@ -164,17 +155,10 @@ const GUARDS: &[Guard] = &[
         imports: &[],
         // Not left to the write guard: its allow-list is wider than this one.
         opaque: &["fs::File"],
-        allowed: &[
-            (
-                "src/cli/session.rs",
-                "the private `StateLock` behind every command's state lock",
-            ),
-            (
-                "src/selfupdate.rs",
-                "the update check's non-blocking refresh lock, outside any \
-                 scope's state (a busy lock skips the check, never waits)",
-            ),
-        ],
+        allowed: &[(
+            "src/cli/session.rs",
+            "the private `StateLock` behind every command's state lock",
+        )],
     },
     Guard {
         // `File::lock` shares its name with `Mutex::lock` and `Stdin::lock`, so
@@ -192,10 +176,6 @@ const GUARDS: &[Guard] = &[
             (
                 "src/policy/active.rs",
                 "`Mutex::lock` on the process-wide active policy",
-            ),
-            (
-                "src/git/command.rs",
-                "`Mutex::lock` on the registry of bounded gits still running",
             ),
             ("src/cli/common.rs", "`Stdin::lock` to read a confirmation"),
             ("src/cli/target.rs", "`Stdin::lock` to read a confirmation"),
@@ -262,6 +242,11 @@ const GUARDS: &[Guard] = &[
             ("src/cli/update.rs", "`spm update`'s summary line"),
             ("src/cli/link.rs", "`spm link`/`unlink`'s summary lines"),
             ("src/cli/init.rs", "`spm init`'s summary lines"),
+            (
+                "src/selfupdate.rs",
+                "only asks whether stdout is a terminal (the update check's gate); \
+                 never writes to it",
+            ),
             ("src/cli/clean.rs", "`spm clean`/`prune`'s report"),
             ("src/cli/target.rs", "`spm target`'s report and prompt"),
             (

@@ -1,28 +1,22 @@
 //! The update notice: tell the user, on stderr, when a newer spm release
 //! exists and what to run to get it, for the way *this* binary was installed.
 //!
-//! The newest release is the highest `vX.Y.Z` tag of spm's repository (one
-//! bounded `git ls-remote`, pre-releases ignored), cached for a day in
-//! `$SPM_HOME/update-check.json` — a failed check included, so an offline
-//! machine does not retry on every run. Everything runs on a background
-//! thread while the command runs, cache reads included (any file may block):
-//! a stale cache is first claimed (under a non-blocking lock,
-//! `update-check.lock`: a run finding it busy does not check, nor does one
-//! finding the cache refreshed once it holds it; its check time is moved to
-//! now, so a run killed mid-check is not retried at once), then refreshed.
-//! The thread also builds the notice (detecting the install channel, which
-//! touches the filesystem too, only when a newer release exists);
-//! [`Check::finish`] waits for it until [`DEADLINE`] after the start at most
-//! (git itself is killed after [`TIMEOUT`]) and prints it. The check never
-//! changes a command's output on stdout or its exit status.
+//! The newest release is the highest `vX.Y.Z` tag of spm's repository, read
+//! with one `git ls-remote` (pre-releases ignored). Only commands that already
+//! contact remotes check (see `Command::checks_for_updates`), so offline and
+//! read-only commands never touch the network. The check starts on a
+//! background thread with the command; [`Check::finish`] waits for it at most
+//! [`WAIT`] once the command is done and prints the notice, else drops it. A
+//! slow git is left to finish (or fail) on its own: it only reads tags. The
+//! check never changes a command's stdout or its exit status.
 
-use crate::{git, jsonfile, paths, shell, version};
-use serde::{Deserialize, Serialize};
+use crate::{git, paths, shell, version};
+use serde::Deserialize;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Set (to anything but `0`/`false`/`no`/`off`) to turn the check off.
 pub const OPT_OUT_ENV: &str = "SPM_NO_UPDATE_CHECK";
@@ -38,131 +32,68 @@ const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// The npm package the launcher is published as (see `npm/build.mjs`).
 const NPM_PACKAGE: &str = "@camunda8/spm";
 
-/// The cache file, under `$SPM_HOME`.
-const CACHE_FILE: &str = "update-check.json";
-
-/// The lock one refresh at a time holds, under `$SPM_HOME`.
-const LOCK_FILE: &str = "update-check.lock";
-
-/// How long a check (successful or not) is trusted before the next one.
-const TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The longest the `git ls-remote` of a refresh may run: it is killed after.
-const TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The longest the check may hold a command, counted from [`Check::start`]:
-/// past it the notice is dropped, whatever the check is stuck on (a cache
-/// file that blocks, a refresh).
-const DEADLINE: Duration = Duration::from_millis(2500);
+/// The longest a finished command waits for the check: past it, no notice.
+const WAIT: Duration = Duration::from_secs(1);
 
 /// The target table of the release binaries, the one `npm/targets.mjs` reads.
 const TARGETS: &str = include_str!("../npm/targets.json");
 
-/// The check of one command run: started before the command, finished after.
-/// One dropped unfinished (a panic unwinding past it) abandons its gits.
-pub struct Check(Option<Started>);
-
-/// The worker reading (and, when stale, refreshing) the cache: every file it
-/// touches may block (a FIFO, a hung network home), so none is touched on the
-/// command's thread.
-struct Started {
-    deadline: Instant,
-    notice: Receiver<Option<String>>,
-    /// Kills the gits the worker still runs ([`git::abandon_remotes`]).
-    abandon: fn(),
-}
-
-impl Started {
-    fn new(notice: Receiver<Option<String>>, abandon: fn()) -> Started {
-        Started {
-            deadline: Instant::now() + deadline(),
-            notice,
-            abandon,
-        }
-    }
-}
+/// The check of one command run: started with the command, finished after it.
+pub struct Check(Option<Receiver<Option<String>>>);
 
 impl Check {
-    /// Start the check unless something silences it: `command_allows` is false
-    /// for the commands that must stay quiet or offline (`--json` output,
-    /// `install --locked`, `doctor` without `--online`); the environment
-    /// silences it too (see [`Gates`]). A fresh cache costs no network.
-    pub fn start(command_allows: bool) -> Check {
+    /// Start the check unless something silences it: `command_checks` is
+    /// false for the commands that never check; the environment silences it
+    /// too (see [`Gates`]).
+    pub fn start(command_checks: bool) -> Check {
         let hook = test_hook();
         let gates = Gates {
-            command_allows,
+            command_checks,
             opted_out: flag(std::env::var_os(OPT_OUT_ENV).as_deref()),
             ci: std::env::var_os("CI").is_some(),
-            interactive: hook.is_some() || std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            interactive: hook.is_some() || interactive(),
             released: hook.is_some() || !cfg!(debug_assertions),
         };
         if !gates.enabled() {
             return Check(None);
         }
-        let Ok(cache) = paths::spm_home().map(|home| home.join(CACHE_FILE)) else {
-            return Check(None);
-        };
         let url = hook.unwrap_or_else(|| REPOSITORY.to_string());
         let (tx, notice_rx) = mpsc::channel();
-        let started = Started::new(notice_rx, git::abandon_remotes);
-        let deadline = started.deadline;
         let worker = std::thread::Builder::new().spawn(move || {
-            let latest = match claim(&cache, now) {
-                Claim::Known(latest) => latest,
-                Claim::Refresh { lock: _lock, now } => {
-                    // git is killed before the deadline, however long the
-                    // cache took: spm never exits leaving it running.
-                    let left = deadline
-                        .saturating_duration_since(Instant::now())
-                        .saturating_sub(DEADLINE - TIMEOUT);
-                    (!left.is_zero())
-                        .then(|| refresh(&url, &cache, now, left))
-                        .flatten()
-                }
-            };
-            // Channel detection touches the filesystem too, so it runs here,
-            // bounded by the deadline, and only when there is news.
+            let latest = git::remote_tags(&url)
+                .ok()
+                .and_then(|tags| newest_release(&tags));
+            // Channel detection touches the filesystem, so it runs here too,
+            // and only when there is news.
             let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok();
             let _ = tx.send(notice(current.as_ref(), latest.as_ref(), || {
                 update_command(&channel(), &target())
             }));
         });
         // No worker (the system refused a thread): no check, the command runs.
-        Check(worker.is_ok().then_some(started))
+        Check(worker.ok().map(|_| notice_rx))
     }
 
-    /// Wait for the worker (until [`DEADLINE`] after the start) and print the
-    /// notice it built, if any — a newer release exists — to stderr. A failed
-    /// write (a closed terminal) is ignored.
-    pub fn finish(mut self) {
-        let Some(started) = self.0.take() else { return };
-        let left = started.deadline.saturating_duration_since(Instant::now());
-        match started.notice.recv_timeout(left) {
-            Ok(Some(text)) => {
-                let _ = std::io::stderr().write_all(text.as_bytes());
-            }
-            Ok(None) => {}
-            Err(_) => (started.abandon)(),
-        }
-    }
-}
-
-impl Drop for Check {
-    fn drop(&mut self) {
-        if let Some(started) = self.0.take() {
-            (started.abandon)();
+    /// Wait for the check (at most [`WAIT`]) and print its notice, if a newer
+    /// release exists, to stderr. A failed write (a closed terminal) is
+    /// ignored.
+    pub fn finish(self) {
+        let Some(notice) = self.0 else { return };
+        if let Ok(Some(text)) = notice.recv_timeout(wait()) {
+            let _ = std::io::stderr().write_all(text.as_bytes());
         }
     }
 }
 
 /// Everything that decides whether a run checks at all.
 struct Gates {
-    command_allows: bool,
+    /// The command contacts remotes anyway.
+    command_checks: bool,
     /// [`OPT_OUT_ENV`] is set.
     opted_out: bool,
     /// `CI` is set (to anything): nobody reads the notice there.
     ci: bool,
-    /// stderr is a terminal, so a person may read it.
+    /// stdout and stderr are terminals (see [`interactive`]).
     interactive: bool,
     /// A release build, not a developer's debug build.
     released: bool,
@@ -170,8 +101,17 @@ struct Gates {
 
 impl Gates {
     fn enabled(&self) -> bool {
-        self.command_allows && !self.opted_out && !self.ci && self.interactive && self.released
+        self.command_checks && !self.opted_out && !self.ci && self.interactive && self.released
     }
+}
+
+/// Whether a person runs spm: stdout and stderr are terminals. Also what lets
+/// a slow git outlive spm harmlessly: on Windows a child inherits every
+/// inheritable handle, so one spm left running would otherwise hold a pipe
+/// spm writes to (`spm outdated | more`) open after spm exits.
+fn interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() && std::io::stderr().is_terminal()
 }
 
 /// An environment flag: set to anything but empty, `0`, `false`, `no` or `off`.
@@ -197,16 +137,14 @@ fn test_hook() -> Option<String> {
     None
 }
 
-/// The [`DEADLINE`] of this run. Debug builds honor `SPM_TEST_CHECK_TIMEOUT`
-/// (seconds, git's [`TIMEOUT`]), so a test acting on a check in flight never
-/// races it; the deadline stays half a second past the timeout.
-fn deadline() -> Duration {
-    let timeout = cfg!(debug_assertions)
-        .then(|| std::env::var("SPM_TEST_CHECK_TIMEOUT").ok())
+/// The [`WAIT`] of this run. Debug builds honor `SPM_TEST_CHECK_WAIT`
+/// (seconds), so a test expecting a notice never races the check.
+fn wait() -> Duration {
+    cfg!(debug_assertions)
+        .then(|| std::env::var("SPM_TEST_CHECK_WAIT").ok())
         .flatten()
         .and_then(|secs| secs.parse().ok())
-        .map_or(TIMEOUT, Duration::from_secs);
-    timeout + (DEADLINE - TIMEOUT)
+        .map_or(WAIT, Duration::from_secs)
 }
 
 /// The target triple this binary was built for (see `build.rs`). Debug builds
@@ -220,122 +158,6 @@ fn target() -> String {
         return target;
     }
     env!("SPM_TARGET").to_string()
-}
-
-/// What `$SPM_HOME/update-check.json` holds.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Cache {
-    /// When the check ran, in seconds since the Unix epoch.
-    checked_at: u64,
-    /// The newest release then, or `None` if the check failed.
-    latest: Option<String>,
-}
-
-impl Cache {
-    fn latest(&self) -> Option<semver::Version> {
-        self.latest
-            .as_deref()
-            .and_then(|v| semver::Version::parse(v).ok())
-    }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// Whether a check made at `checked_at` still holds at `now`. A check from the
-/// future (the clock went back) does not.
-fn fresh(checked_at: u64, now: u64) -> bool {
-    checked_at <= now && now - checked_at < TTL.as_secs()
-}
-
-/// The cache at `path`, unless it is missing or unreadable.
-fn read(path: &Path) -> Option<Cache> {
-    jsonfile::load(path).ok()
-}
-
-/// Record a check at `now` that found `latest`; best effort: whether it was
-/// recorded.
-fn save(path: &Path, now: u64, latest: Option<String>) -> bool {
-    if let Some(home) = path.parent() {
-        let _ = std::fs::create_dir_all(home);
-    }
-    let record = Cache {
-        checked_at: now,
-        latest,
-    };
-    jsonfile::save(path, &record).is_ok()
-}
-
-/// Whether this run refreshes the cache.
-enum Claim {
-    /// It does not: the cache is fresh, or another run is refreshing it.
-    Known(Option<semver::Version>),
-    /// It does, holding the refresh lock (released when the file is dropped,
-    /// or the process exits) until the refresh ends, and records the check
-    /// at `now`.
-    Refresh { lock: std::fs::File, now: u64 },
-}
-
-/// Claim the refresh of a stale `cache`: take the refresh lock beside it
-/// without waiting (busy: another run is refreshing, so this one keeps what is
-/// known), re-read the cache and the `clock` under it (that run may just have
-/// finished), then move its check time to now, so a run killed mid-refresh is
-/// not retried on every start.
-fn claim(cache: &Path, clock: impl Fn() -> u64) -> Claim {
-    let now = clock();
-    let known = |record: Option<Cache>| Claim::Known(record.and_then(|r| r.latest()));
-    match read(cache) {
-        Some(record) if fresh(record.checked_at, now) => known(Some(record)),
-        stale => {
-            let Some(lock) = try_lock(&cache.with_file_name(LOCK_FILE)) else {
-                return known(stale);
-            };
-            // Read the clock again under the lock: a refresh another run
-            // finished meanwhile is newer than the first reading.
-            let now = clock();
-            match read(cache) {
-                Some(record) if fresh(record.checked_at, now) => known(Some(record)),
-                // A check this run cannot record would run again on every
-                // run, so it does not run at all.
-                stale => {
-                    let latest = stale.and_then(|record| record.latest);
-                    if save(cache, now, latest.clone()) {
-                        Claim::Refresh { lock, now }
-                    } else {
-                        Claim::Known(latest.and_then(|v| semver::Version::parse(&v).ok()))
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The exclusive lock on `path`, unless another process holds it.
-fn try_lock(path: &Path) -> Option<std::fs::File> {
-    if let Some(home) = path.parent() {
-        let _ = std::fs::create_dir_all(home);
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .ok()?;
-    file.try_lock().ok()?;
-    Some(file)
-}
-
-/// Ask `url` for its newest release and cache the answer (a failure too).
-fn refresh(url: &str, cache: &Path, now: u64, timeout: Duration) -> Option<semver::Version> {
-    let latest = git::remote_tags_within(url, timeout)
-        .ok()
-        .and_then(|tags| newest_release(&tags));
-    let _ = save(cache, now, latest.as_ref().map(ToString::to_string));
-    latest
 }
 
 /// The newest `vX.Y.Z` tag, by the shared tag-to-version rule; pre-releases
@@ -449,81 +271,6 @@ mod tests {
         semver::Version::parse(s).unwrap()
     }
 
-    /// A check the command never finished (a panic unwound past it) still
-    /// kills the gits its worker runs: spm is exiting.
-    #[test]
-    fn an_unfinished_check_abandons_its_gits() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static ABANDONED: AtomicBool = AtomicBool::new(false);
-        let (_worker, notice) = mpsc::channel();
-        let check = Check(Some(Started::new(notice, || {
-            ABANDONED.store(true, Ordering::SeqCst)
-        })));
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _check = check;
-            panic!("the command panicked");
-        }));
-        assert!(ABANDONED.load(Ordering::SeqCst));
-    }
-
-    /// Runs starting together refresh once: the first claims the stale cache
-    /// and holds the refresh lock; another, finding the cache stale again
-    /// meanwhile, keeps its answer and leaves it alone rather than refresh too.
-    /// (A released lock is never re-taken here: a child another test forks
-    /// meanwhile could still hold it, #143.)
-    #[test]
-    fn simultaneous_starts_refresh_once() {
-        let home = crate::testutil::scratch_path("spm-update-claim");
-        let cache = home.join(CACHE_FILE);
-        save(&cache, 1, Some("1.0.0".into()));
-        let now = 1 + TTL.as_secs() + 1;
-
-        let first = claim(&cache, || now);
-        assert!(matches!(first, Claim::Refresh { now: at, .. } if at == now));
-        assert_eq!(read(&cache).unwrap().checked_at, now);
-
-        save(&cache, 1, Some("1.0.0".into()));
-        match claim(&cache, || now) {
-            Claim::Known(latest) => assert_eq!(latest, Some(v("1.0.0"))),
-            Claim::Refresh { .. } => panic!("refreshed while another run holds the lock"),
-        }
-        assert_eq!(read(&cache).unwrap().checked_at, 1);
-        drop(first);
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    /// A run that read the time before another run refreshed the cache (and
-    /// released the lock) finds that refresh, newer than its own reading,
-    /// fresh once it holds the lock: it neither checks again nor records an
-    /// older check time.
-    #[test]
-    fn a_refresh_finished_while_claiming_is_fresh() {
-        use std::cell::Cell;
-        let home = crate::testutil::scratch_path("spm-update-overlap");
-        let cache = home.join(CACHE_FILE);
-        save(&cache, 1, Some("1.0.0".into()));
-        let before = 1 + TTL.as_secs() + 1;
-        let other = before + 5;
-        let readings = Cell::new(0);
-        let clock = || {
-            readings.set(readings.get() + 1);
-            if readings.get() == 1 {
-                // The other run refreshes between this reading and the lock.
-                save(&cache, other, Some("2.0.0".into()));
-                before
-            } else {
-                other + 1
-            }
-        };
-
-        match claim(&cache, clock) {
-            Claim::Known(latest) => assert_eq!(latest, Some(v("2.0.0"))),
-            Claim::Refresh { .. } => panic!("refreshed again over a newer check"),
-        }
-        assert_eq!(read(&cache).unwrap().checked_at, other);
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-
     #[test]
     fn newest_release_is_the_highest_v_tag_without_a_pre_release() {
         let tags: Vec<String> = [
@@ -543,18 +290,9 @@ mod tests {
     }
 
     #[test]
-    fn a_check_is_fresh_for_a_day_and_never_from_the_future() {
-        let day = TTL.as_secs();
-        assert!(fresh(1_000, 1_000));
-        assert!(fresh(1_000, 1_000 + day - 1));
-        assert!(!fresh(1_000, 1_000 + day));
-        assert!(!fresh(1_001, 1_000));
-    }
-
-    #[test]
     fn every_gate_silences_the_check() {
         let open = || Gates {
-            command_allows: true,
+            command_checks: true,
             opted_out: false,
             ci: false,
             interactive: true,
@@ -562,7 +300,7 @@ mod tests {
         };
         assert!(open().enabled());
         let closed: [fn(&mut Gates); 5] = [
-            |g| g.command_allows = false,
+            |g| g.command_checks = false,
             |g| g.opted_out = true,
             |g| g.ci = true,
             |g| g.interactive = false,

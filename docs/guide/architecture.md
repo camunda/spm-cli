@@ -101,7 +101,6 @@ flowchart TD
   scan --> jsonutil
   scope --> paths
   selfupdate --> git
-  selfupdate --> jsonfile
   selfupdate --> paths
   selfupdate --> shell
   selfupdate --> version

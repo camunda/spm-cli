@@ -277,28 +277,27 @@ enum TargetCommand {
 }
 
 impl Command {
-    /// Whether this run may check for a newer spm (see [`selfupdate`]): not
-    /// with machine-readable output (`--json`), not for a command that
-    /// promises no network (`doctor` without `--online`) and not for the CI
-    /// gate (`install --locked`). Every command is listed, so a new one
-    /// decides.
-    fn allows_update_check(&self) -> bool {
+    /// Whether this run checks for a newer spm (see [`selfupdate`]): only a
+    /// command that contacts remotes anyway, so offline and read-only ones
+    /// never touch the network for it; and not with machine-readable output
+    /// (`--json`) or for the CI gate (`install --locked`). Every command is
+    /// listed, so a new one decides.
+    fn checks_for_updates(&self) -> bool {
         match self {
-            Command::List { output, .. }
-            | Command::Status { output, .. }
-            | Command::Outdated { output, .. }
-            | Command::Scan { output, .. } => !output.json,
-            Command::Doctor { online, output, .. } => *online && !output.json,
+            Command::Add { .. } | Command::Update { .. } => true,
             Command::Install { locked, .. } => !locked,
+            Command::Outdated { output, .. } => !output.json,
+            Command::Doctor { online, output, .. } => *online && !output.json,
             Command::Init { .. }
-            | Command::Add { .. }
+            | Command::List { .. }
+            | Command::Status { .. }
+            | Command::Scan { .. }
             | Command::Target { .. }
             | Command::Remove { .. }
             | Command::Link { .. }
             | Command::Unlink { .. }
-            | Command::Update { .. }
             | Command::Clean { .. }
-            | Command::Prune { .. } => true,
+            | Command::Prune { .. } => false,
         }
     }
 }
@@ -308,7 +307,7 @@ impl Command {
 /// the outcome, so the notice comes last, whether or not the command failed.
 pub fn run() -> (Result<()>, selfupdate::Check) {
     let cli = Cli::parse();
-    let check = selfupdate::Check::start(cli.command.allows_update_check());
+    let check = selfupdate::Check::start(cli.command.checks_for_updates());
     (dispatch(cli.command), check)
 }
 

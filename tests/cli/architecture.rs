@@ -81,10 +81,7 @@ const ALLOWED_EDGES: &[(&str, &[&str])] = &[
             "version",
         ],
     ),
-    (
-        "selfupdate",
-        &["git", "jsonfile", "paths", "shell", "version"],
-    ),
+    ("selfupdate", &["git", "paths", "shell", "version"]),
     (
         "transitive",
         &[

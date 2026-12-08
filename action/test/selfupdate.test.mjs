@@ -16,10 +16,17 @@ function releaseRepo(dir) {
   return url;
 }
 
-/// The environment of a checking run (`spm list`, which fails outside a
-/// project but still checks; `--version` exits before the check starts): a hermetic release repo and SPM_HOME.
+/// The environment of a checking run (`spm outdated`, which fails outside a
+/// project but still checks): a hermetic release repo and SPM_HOME, and a
+/// wait for the check no test reaches.
 function checkingEnv(dir, extra = {}) {
-  const env = { ...process.env, SPM_HOME: join(dir, "home"), SPM_TEST_RELEASE_REPO: releaseRepo(dir), ...extra };
+  const env = {
+    ...process.env,
+    SPM_HOME: join(dir, "home"),
+    SPM_TEST_RELEASE_REPO: releaseRepo(dir),
+    SPM_TEST_CHECK_WAIT: "600",
+    ...extra,
+  };
   for (const k of ["CI", "SPM_NO_UPDATE_CHECK", "SPM_INSTALL_CHANNEL", "SPM_POLICY"]) if (!(k in extra)) delete env[k];
   return env;
 }
@@ -28,7 +35,7 @@ test("the notice names each target's release asset as assetName does", (t) => {
   const dir = tempDir(t);
   const env = checkingEnv(dir);
   for (const target of TARGETS) {
-    const r = run(spmBin(), ["list"], { cwd: dir, env: { ...env, SPM_TEST_TARGET: target.rustTarget }, allowFail: true });
+    const r = run(spmBin(), ["outdated"], { cwd: dir, env: { ...env, SPM_TEST_TARGET: target.rustTarget }, allowFail: true });
     assert.ok(
       r.stderr.includes(`--pattern ${assetName(target)}\n`),
       `${target.rustTarget}: ${r.stderr}`,
@@ -47,6 +54,6 @@ test("the npm launcher makes the notice suggest the npm update", (t) => {
     copyFileSync(from, to);
   }
   chmodSync(binary, 0o755);
-  const r = run(process.execPath, [launcher, "list"], { cwd: dir, env: checkingEnv(dir), allowFail: true });
+  const r = run(process.execPath, [launcher, "outdated"], { cwd: dir, env: checkingEnv(dir), allowFail: true });
   assert.match(r.stderr, /Update with:\n {2}npm i -g @camunda8\/spm@latest\n/);
 });
