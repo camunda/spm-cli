@@ -1,7 +1,7 @@
 //! The update notice (`src/selfupdate.rs`): a debug build checks only when
 //! `SPM_TEST_RELEASE_REPO` points it at a hermetic `file://` release repo.
 
-use crate::common::{git_in, make_repo, write_manifest, Sandbox};
+use crate::common::{git_in, make_repo, Sandbox};
 use std::process::{Command, Output};
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -136,6 +136,7 @@ fn a_machine_policy_denying_the_release_repo_skips_the_check() {
 #[cfg(unix)]
 #[test]
 fn a_git_that_does_not_answer_cannot_hold_the_command() {
+    use crate::common::write_manifest;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
