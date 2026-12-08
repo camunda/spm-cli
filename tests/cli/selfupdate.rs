@@ -127,8 +127,8 @@ fn a_machine_policy_denying_the_release_repo_skips_the_check() {
 
 /// A git that does not answer cannot hold the command: spm exits after its
 /// short wait and leaves git to finish on its own. The release repo's
-/// transport is a helper that announces itself through `ready`, then blocks
-/// until the test releases `gate` once spm has exited.
+/// transport is a helper that opens `gate`, announces itself through `ready`,
+/// then blocks reading `gate` until the test closes it once spm has exited.
 #[cfg(unix)]
 #[test]
 fn a_git_that_does_not_answer_cannot_hold_the_command() {
@@ -145,9 +145,9 @@ fn a_git_that_does_not_answer_cannot_hold_the_command() {
     std::fs::write(
         &helper,
         format!(
-            "#!/bin/sh\nexec 3>'{}'\nexec cat '{}' >/dev/null\n",
-            ready.display(),
-            gate.display()
+            "#!/bin/sh\nexec 4<'{}' 3>'{}'\nexec cat <&4 >/dev/null\n",
+            gate.display(),
+            ready.display()
         ),
     )
     .unwrap();
@@ -159,6 +159,14 @@ fn a_git_that_does_not_answer_cannot_hold_the_command() {
         opened.send(()).unwrap();
         let _ = closed.send(held.read_to_end(&mut Vec::new()).is_ok());
     });
+    // The test holds the gate's only write end (opened read-write, so the open
+    // does not wait for the helper): the helper's `cat` blocks reading it until
+    // the test drops it, however the test ends.
+    let release = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .unwrap();
     let plain = sb.spm(CHECKING);
     let child = checking_command(&sb, &format!("ext::{}", helper.display()), CHECKING)
         .env("SPM_TEST_CHECK_WAIT", "1")
@@ -170,28 +178,20 @@ fn a_git_that_does_not_answer_cannot_hold_the_command() {
     is_open
         .recv_timeout(bound)
         .expect("the check never started");
-    // The helper is waiting on the gate: released however the test ends, so
-    // the git spm left behind always finishes on its own.
-    let release = Release(gate);
     let out = child
         .recv_timeout(bound)
         .expect("the check held the command");
+    assert_eq!(
+        helper_gone.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "the helper did not block: spm had nothing to wait for"
+    );
+    // Released, the git spm left behind finishes on its own.
     drop(release);
     assert_eq!(helper_gone.recv_timeout(bound), Ok(true));
     assert_eq!(out.status.code(), plain.status.code());
     assert_eq!(out.stdout, plain.stdout);
     assert!(!stderr(&out).contains("is available"), "{}", stderr(&out));
-}
-
-/// Opens (and closes) the FIFO a helper blocks reading, once dropped.
-#[cfg(unix)]
-struct Release(std::path::PathBuf);
-
-#[cfg(unix)]
-impl Drop for Release {
-    fn drop(&mut self) {
-        let _ = std::fs::OpenOptions::new().write(true).open(&self.0);
-    }
 }
 
 /// Runs a command on a thread, so the test can bound how long it waits.
